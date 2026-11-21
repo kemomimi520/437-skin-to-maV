@@ -22,7 +22,16 @@ end
 function NativeUiText.SkinAssetPath(file)
     assert(type(file)=='string' and not file:find('[/\\]') and not file:find('..',1,true),
         'Invalid original font resource filename')
-    return scale3Getter(CS.Malody.Scene.Play.Skin.SkinRuntime.instance,'get_BaseDir')..'/'..file
+    local runtime=CS.Malody.Scene.Play.Skin.SkinRuntime.instance
+    local dir
+    if scale3Getter then
+        dir=scale3Getter(runtime,'get_BaseDir')
+    else
+        local ok,v=pcall(function() return runtime.BaseDir or (runtime.get_BaseDir and runtime:get_BaseDir()) end)
+        assert(ok and type(v)=='string','Original skin BaseDir is unavailable')
+        dir=v
+    end
+    return dir..'/'..file
 end
 function NativeUiText.ReadSkinBytes(file)
     local data=CS.System.IO.File.ReadAllBytes(NativeUiText.SkinAssetPath(file))
@@ -75,9 +84,13 @@ function NativeUiText.Bind(module,entry)
     local fitter=provider.gameObject:GetComponent(typeof(U.UI.ContentSizeFitter))
     local fitterWasEnabled=fitter and fitter.enabled or false
     if fitter then fitter.enabled=false end
-    NativeUiText.items[#NativeUiText.items+1]={module=module,provider=provider,
+    local noMotion=(not entry.source_motion) and (entry.motions==nil or #entry.motions==0)
+    local item={module=module,provider=provider,
         rect=provider.gameObject:GetComponent(typeof(U.RectTransform)),font=font,config=config,graphics={},
-        name=entry.handle,fitter_was_enabled=fitterWasEnabled,fitter_present=fitter~=nil}
+        name=entry.handle,fitter_was_enabled=fitterWasEnabled,fitter_present=fitter~=nil,
+        bound_static_color=noMotion}
+    entry.text_state=item
+    NativeUiText.items[#NativeUiText.items+1]=item
 end
 local function glyphImage(item,index)
     if item.graphics[index] then return item.graphics[index] end
@@ -95,49 +108,66 @@ function NativeUiText.Update()
     local U=CS.UnityEngine
     local time=U.Time;local fc=time and time.frameCount
     for idx,item in ipairs(NativeUiText.items) do
-        local skipText=false
-        if fc~=nil and item._prev_fc~=nil and fc~=item._prev_fc and item.drawn and item.raw_text~='' and (item._polls or 0)>4 and ((fc+idx)%120)~=0 then
-            skipText=true
+        local sameRealFrame=false
+        if fc~=nil and item._prev_fc~=nil then
+            if fc~=item._prev_fc then item._real_fc=true
+            elseif item._real_fc and item.drawn and not item.config.version_marker then sameRealFrame=true end
         end
-        local provider=item.provider
-        local changedText=false
-        if not skipText then
-            item._polls=(item._polls or 0)+1
-            local raw=provider.text or ''
-            if item.raw_text~=raw or item.config.version_marker then
-                item.raw_text=raw
-                local text=NativeUiText.ResolveVersion(raw,item.config)
-                if item.text~=text then
-                    local rows,width,height,pages=NativeUiText.Plan(item.font,text)
-                    item.rows=rows;item.pages=pages;item.width=width;item.height=height;item.text=text
-                    changedText=true
+        if not sameRealFrame then
+            local skipText=false
+            if fc~=nil and item._prev_fc~=nil and fc~=item._prev_fc and item.drawn and item.raw_text~='' and (item._polls or 0)>4 and ((fc+idx)%15)~=0 then
+                skipText=true
+            end
+            local provider=item.provider
+            local changedText=false
+            if not skipText then
+                item._polls=(item._polls or 0)+1
+                local raw=provider.text or ''
+                if item.raw_text~=raw or item.config.version_marker then
+                    item.raw_text=raw
+                    local text=NativeUiText.ResolveVersion(raw,item.config)
+                    if item.text~=text then
+                        local rows,width,height,pages=NativeUiText.Plan(item.font,text)
+                        item.rows=rows;item.pages=pages;item.width=width;item.height=height;item.text=text
+                        changedText=true
+                    end
                 end
             end
-        end
-        local color=provider.color
-        local changedColor=(not item.has_color) or item.cr~=color.r or item.cg~=color.g or item.cb~=color.b or item.ca~=color.a
-        if changedText or not item.drawn then
-            local factor=item.config.units_per_pixel
-            item.rect.sizeDelta=U.Vector2(item.width*factor,item.height*factor)
-            for index,row in ipairs(item.rows) do
-                local image=glyphImage(item,index);local page=item.pages[row.page]
-                image.enabled=true;image.texture=page.texture
-                -- Original GL cache rows start at the glyph TOP; Unity's usual
-                -- RawImage V direction is opposite. Preserve the source rows.
-                image.uvRect=U.Rect(row.u/page.width,(row.v+row.height)/page.height,
-                    row.width/page.width,-row.height/page.height)
-                image.rectTransform.anchoredPosition=U.Vector2(row.x*factor,(row.top-row.height)*factor)
-                image.rectTransform.sizeDelta=U.Vector2(row.width*factor,row.height*factor)
-                image.color=color
+            local ms=item.motion_state
+            local canSkipColor=(item.bound_static_color==true) or (ms~=nil and ms.all_done==true)
+            local skipColor=canSkipColor and skipText and not changedText and item.drawn and item.has_color and ((fc+idx)%30)~=0
+            if not skipColor then
+                local color=provider.color
+                local changedColor=(not item.has_color) or item.cr~=color.r or item.cg~=color.g or item.cb~=color.b or item.ca~=color.a
+                local vis=(color.a==nil or color.a>0)
+                if changedText or not item.drawn then
+                    local factor=item.config.units_per_pixel
+                    item.rect.sizeDelta=U.Vector2(item.width*factor,item.height*factor)
+                    for index,row in ipairs(item.rows) do
+                        local image=glyphImage(item,index);local page=item.pages[row.page]
+                        image.enabled=vis;image.texture=page.texture
+                        -- Original GL cache rows start at the glyph TOP; Unity's usual
+                        -- RawImage V direction is opposite. Preserve the source rows.
+                        image.uvRect=U.Rect(row.u/page.width,(row.v+row.height)/page.height,
+                            row.width/page.width,-row.height/page.height)
+                        image.rectTransform.anchoredPosition=U.Vector2(row.x*factor,(row.top-row.height)*factor)
+                        image.rectTransform.sizeDelta=U.Vector2(row.width*factor,row.height*factor)
+                        image.color=color
+                    end
+                    for index=#item.rows+1,#item.graphics do item.graphics[index].enabled=false end
+                    item.drawn=true
+                    item.cr=color.r;item.cg=color.g;item.cb=color.b;item.ca=color.a;item.has_color=true
+                elseif changedColor then
+                    for index=1,#item.rows do
+                        local img=item.graphics[index]
+                        img.color=color
+                        if img.enabled~=vis then img.enabled=vis end
+                    end
+                    item.cr=color.r;item.cg=color.g;item.cb=color.b;item.ca=color.a;item.has_color=true
+                end
             end
-            for index=#item.rows+1,#item.graphics do item.graphics[index].enabled=false end
-            item.drawn=true
-            item.cr=color.r;item.cg=color.g;item.cb=color.b;item.ca=color.a;item.has_color=true
-        elseif changedColor then
-            for index=1,#item.rows do item.graphics[index].color=color end
-            item.cr=color.r;item.cg=color.g;item.cb=color.b;item.ca=color.a;item.has_color=true
+            if not skipText and provider.enabled~=false then provider.enabled=false end
+            if fc~=nil then item._prev_fc=fc end
         end
-        if not skipText and provider.enabled~=false then provider.enabled=false end
-        if fc~=nil then item._prev_fc=fc end
     end
 end

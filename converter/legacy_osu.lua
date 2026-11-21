@@ -65,12 +65,18 @@ function LegacyOsu.Parse(text)
     assert(settings.Mode and integer(settings.Mode)==3 and keys>=1 and keys<=10,
         'Ma Skin Bridge: original OSU adapter requires mania with 1..10 keys')
     assert(#timing>0 and #timing<=100000,'Ma Skin Bridge: OSU timing input bounds')
-    assert(#rawNotes>0 and #rawNotes<=16384,'Ma Skin Bridge: OSU note count exceeds verified sort range')
+    assert(#rawNotes>0 and #rawNotes<=100000,'Ma Skin Bridge: OSU note count exceeds verified sort range')
     local rows,points,effects={},{},{};local tempo
     local function beatAt(time)
-        local row=assert(rows[1],'Ma Skin Bridge: OSU requires an initial uninherited timing point')
-        for i=2,#rows do if rows[i].offset>time then break end;row=rows[i] end
-        local value=LegacyClock.Beat(row.beat)+(time-row.offset)/row.length
+        local nRows=#rows
+        assert(nRows>0,'Ma Skin Bridge: OSU requires an initial uninherited timing point')
+        local lo,hi=1,nRows
+        while lo<hi do
+            local mid=(lo+hi+1)//2
+            if rows[mid].offset<=time then lo=mid else hi=mid-1 end
+        end
+        local row=rows[lo]
+        local value=row.beat_val+(time-row.offset)/row.length
         return LegacyOsu.Fraction(value,row.length)
     end
     for _,fields in ipairs(timing) do
@@ -93,7 +99,7 @@ function LegacyOsu.Parse(text)
             effects[#effects+1]={offset=time}
             effects[#effects+1]={offset=time,value=1}
         end
-        rows[#rows+1]={offset=time,beat=beat,length=tempo.length}
+        rows[#rows+1]={offset=time,beat=beat,beat_val=LegacyClock.Beat(beat),length=tempo.length}
     end
     local notes={};local width=512//keys
     for index,fields in ipairs(rawNotes) do
@@ -105,9 +111,16 @@ function LegacyOsu.Parse(text)
         notes[#notes+1]={nid=index-1,lane=lane,time=time,endtime=finish,
             beat=beatAt(time),endbeat=beatAt(finish),source_order=index-1}
     end
-    local sorted={}
-    for _,note in ipairs(notes) do sorted[#sorted+1]={beat=note.beat,note=note} end
-    LegacyNoteSort.Source(sorted)
+    local sorted={};local canonical=true
+    for _,note in ipairs(notes) do
+        local b=note.beat
+        if canonical and not (b and #b==3 and math.type(b[1])=='integer' and math.type(b[2])=='integer'
+                and math.type(b[3])=='integer' and b[1]>=0 and b[1]<=2147483647 and b[2]>=0 and b[2]<b[3] and b[3]<=65535) then
+            canonical=false
+        end
+        sorted[#sorted+1]={beat=b,note=note}
+    end
+    if canonical then LegacyNoteSort.Source(sorted) else LegacyNoteSort.SourceGeneral(sorted) end
     for _,row in ipairs(sorted) do row.note.legacy_order=row.legacy_order end
     return {absolute=true,keys=keys,timepoints=points,effects=effects,notes=notes}
 end

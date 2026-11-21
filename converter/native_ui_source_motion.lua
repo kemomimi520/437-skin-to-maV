@@ -3,11 +3,15 @@
 -- Queue/gap/retirement math follows the retained runtime.lua aniActive /
 -- aniPercent implementation and original AnimationManager 0x6c3030.
 local NativeUiMotion={items={},_prelude={}}
+do
+local cachedFrameAspect
 function NativeUiMotion.Clear()
     NativeUiMotion.items={}
     NativeUiMotion._prelude={}
     NativeUiMotion._all_done=false
     NativeUiMotion._actions_done=false
+    NativeUiMotion._has_any_sys=false
+    cachedFrameAspect=nil
 end
 local function preludeEffectiveTime(time,sys_time,playing,loaded)
     if sys_time==nil then return math.modf(time),nil end
@@ -130,8 +134,9 @@ local function live_aspect()
 end
 local function resolve_endpoint(vals,pcts,pxs,i)
     if pcts and pcts[i] and pcts[i]~=0 then
-        local aspect=live_aspect()
-        if aspect then return pxs[i]+pcts[i]*aspect end
+        local aspect=cachedFrameAspect
+        if aspect==nil then aspect=live_aspect();cachedFrameAspect=aspect or false end
+        if aspect and aspect~=false then return pxs[i]+pcts[i]*aspect end
     end
     return vals[i]
 end
@@ -165,6 +170,7 @@ NativeUiMotion.SkewMatrix=skewMatrix
 NativeUiMotion.SkewFactors=skewFactors
 NativeUiMotion.SkewAnchor=skewAnchor
 local function syncSkew(item)
+    item._skew_dirty=false
     local skewX,skewY=item.skewX or 0,item.skewY or 0
     local state=item.skew_wrap
     if not state and skewX==0 and skewY==0 then return end
@@ -227,6 +233,22 @@ local function syncSkew(item)
     end
     state.lx,state.ly,state.rotate,state.skewX,state.skewY=lx,ly,rotate,skewX,skewY
     state.width,state.height=width,height
+    item.geom_ver=(item.geom_ver or 0)+1
+end
+local function setModX(item,m,v)
+    if item._cx==nil or math.abs(v-item._cx)>1e-5 then m.X=v;item._cx=v;item._skew_dirty=true;item.geom_ver=(item.geom_ver or 0)+1 end
+end
+local function setModY(item,m,v)
+    if item._cy==nil or math.abs(v-item._cy)>1e-5 then m.Y=v;item._cy=v;item._skew_dirty=true;item.geom_ver=(item.geom_ver or 0)+1 end
+end
+local function setModW(item,m,v)
+    if item._cw==nil or math.abs(v-item._cw)>1e-5 then m.Width=v;item._cw=v;item._skew_dirty=true;item.geom_ver=(item.geom_ver or 0)+1 end
+end
+local function setModH(item,m,v)
+    if item._ch==nil or math.abs(v-item._ch)>1e-5 then m.Height=v;item._ch=v;item._skew_dirty=true;item.geom_ver=(item.geom_ver or 0)+1 end
+end
+local function setModRot(item,m,v)
+    if item._crot==nil or math.abs(v-item._crot)>1e-5 then m.Rotate=v;item._crot=v;item._skew_dirty=true;item.geom_ver=(item.geom_ver or 0)+1 end
 end
 local function apply(item,a,p)
     local m=item.module
@@ -236,39 +258,63 @@ local function apply(item,a,p)
         return from+(to-from)*p
     end
     local method=a.method
-    if method=='DoMove' then m.X=mix(1);m.Y=mix(2)
-    elseif method=='DoMoveX' then m.X=mix(1)
-    elseif method=='DoMoveY' then m.Y=mix(1)
-    elseif method=='DoResize' then m.Width=mix(1);m.Height=mix(2)
-    elseif method=='DoWidth' then m.Width=mix(1)
-    elseif method=='DoHeight' then m.Height=mix(1)
-    elseif method=='DoRotate' then m.Rotate=mix(1)
+    if method=='DoMove' then setModX(item,m,mix(1));setModY(item,m,mix(2))
+    elseif method=='DoMoveX' then setModX(item,m,mix(1))
+    elseif method=='DoMoveY' then setModY(item,m,mix(1))
+    elseif method=='DoResize' then setModW(item,m,mix(1));setModH(item,m,mix(2))
+    elseif method=='DoWidth' then setModW(item,m,mix(1))
+    elseif method=='DoHeight' then setModH(item,m,mix(1))
+    elseif method=='DoRotate' then setModRot(item,m,mix(1))
     elseif method=='DoAlpha' then
         -- Cocos stores a byte, including truncation at intermediate values.
         local from=math.min(255,math.max(0,math.floor(float(a.from[1]*float(2.55)))))
         local to=math.min(255,math.max(0,math.floor(float(a.to[1]*float(2.55)))))
         local byte=math.floor(float(from+(to-from)*p))
+        if item._calpha_byte==byte and not (item.frames and item.frames.static_start) then return end
+        item._calpha_byte=byte
         -- xLua's integer setter returns zero for a non-integral Lua number.
         -- Preserve the old byte exactly on the ordinary UI Graphics instead
         -- of quantizing the source opacity to maV's integer percentages.
-        m.Alpha=math.floor(byte*100/255)
+        if not item.plane_ui then
+            local alphaPct=math.floor(byte*100/255)
+            if item._calpha_pct~=alphaPct then m.Alpha=alphaPct;item._calpha_pct=alphaPct end
+        end
         local pma=item.pma_rgb
         local r=pma and math.floor(pma[1]*byte/255)/255
         local g=pma and math.floor(pma[2]*byte/255)/255
         local b=pma and math.floor(pma[3]*byte/255)/255
-        for _,graphic in ipairs(item.graphics) do
-            local color=graphic.color
-            if pma then color.r=r;color.g=g;color.b=b end
-            color.a=byte/255;graphic.color=color
+        local af=byte/255
+        local vis=byte>0
+        local cullZero=item.can_cull_zero
+        for idx,graphic in ipairs(item.graphics) do
+            if cullZero and item.base_enabled[idx] then
+                if graphic.enabled~=vis then graphic.enabled=vis end
+            end
+            local bc=item.base_colors[idx]
+            if not pma and bc and CS and CS.UnityEngine and CS.UnityEngine.Color then
+                graphic.color=CS.UnityEngine.Color(bc[1],bc[2],bc[3],af)
+            elseif pma and CS and CS.UnityEngine and CS.UnityEngine.Color then
+                graphic.color=CS.UnityEngine.Color(r,g,b,af)
+            else
+                local color=graphic.color
+                if pma then color.r=r;color.g=g;color.b=b end
+                color.a=af;graphic.color=color
+            end
         end
     elseif method=='DoScale' then
-        m.Width=item.base.Width*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'width') or 1)
-        m.Height=item.base.Height*mix(2)*(item.frames and NativeUiFrames.Ratio(item.frames,'height') or 1)
-    elseif method=='DoScaleX' then m.Width=item.base.Width*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'width') or 1)
-    elseif method=='DoScaleY' then m.Height=item.base.Height*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'height') or 1)
-    elseif method=='DoSkew' then item.skewX=mix(1);item.skewY=mix(2)
-    elseif method=='DoSkewX' then item.skewX=mix(1)
-    elseif method=='DoSkewY' then item.skewY=mix(1)
+        setModW(item,m,item.base.Width*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'width') or 1))
+        setModH(item,m,item.base.Height*mix(2)*(item.frames and NativeUiFrames.Ratio(item.frames,'height') or 1))
+    elseif method=='DoScaleX' then setModW(item,m,item.base.Width*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'width') or 1))
+    elseif method=='DoScaleY' then setModH(item,m,item.base.Height*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'height') or 1))
+    elseif method=='DoSkew' then
+        local sx,sy=mix(1),mix(2)
+        if item.skewX~=sx or item.skewY~=sy then item.skewX=sx;item.skewY=sy;item._skew_dirty=true end
+    elseif method=='DoSkewX' then
+        local sx=mix(1)
+        if item.skewX~=sx then item.skewX=sx;item._skew_dirty=true end
+    elseif method=='DoSkewY' then
+        local sy=mix(1)
+        if item.skewY~=sy then item.skewY=sy;item._skew_dirty=true end
     else error('Unmapped source UI method '..tostring(method)) end
 end
 function NativeUiMotion.Bind(module,entry)
@@ -286,9 +332,17 @@ function NativeUiMotion.Bind(module,entry)
         if a.method=='DoSkew' or a.method=='DoSkewX' or a.method=='DoSkewY' then hasSkew=true end
         if a.clock=='system' then hasSys=true end
     end
-    local item={module=module,rect=module.transform,motions=entry.motions,base=base,states={},retired={},
-        graphics={},base_alphas={},base_colors={},pma_rgb=entry.pma_rgb,frames=entry.frame_state,
+    local canCullZero=(not entry.source_plane_ui) and (not entry.source_text) and (not entry.source_events)
+        and (not entry.source_frames) and (not entry.source_strip) and (not entry.source_meter)
+        and (not entry.source_number) and (not entry.source_judge_counter) and (not entry.source_musicbar)
+    local item={module=module,rect=module.transform,go=module.gameObject or (module.transform and module.transform.gameObject),
+        motions=entry.motions,base=base,states={},retired={},
+        graphics={},base_alphas={},base_colors={},base_enabled={},pma_rgb=entry.pma_rgb,frames=entry.frame_state,
+        plane_ui=entry.source_plane_ui~=nil,can_cull_zero=canCullZero,geom_ver=0,
         has_skew=hasSkew,has_sys=hasSys,skewX=0,skewY=0,anchor=entry.source_anchor or 4,tex_size=entry.source_tex_size}
+    entry.motion_state=item
+    if entry.text_state then entry.text_state.motion_state=item end
+    if entry.strip_state then entry.strip_state.motion_state=item end
     for _,a in ipairs(item.motions) do
         if a.method=='DoAlpha' then
             xlua.load_assembly('UnityEngine.UI')
@@ -307,6 +361,7 @@ function NativeUiMotion.Bind(module,entry)
                         local c=graphic.color
                         item.base_alphas[#item.base_alphas+1]=c.a
                         item.base_colors[#item.base_colors+1]={c.r,c.g,c.b}
+                        item.base_enabled[#item.base_enabled+1]=(graphic.enabled==true)
                     end
                 end
                 for child=0,transform.childCount-1 do visit(transform:GetChild(child)) end
@@ -317,8 +372,14 @@ function NativeUiMotion.Bind(module,entry)
         end
     end
     NativeUiMotion.items[#NativeUiMotion.items+1]=item
+    if hasSys then NativeUiMotion._has_any_sys=true end
+    item.first_active=1
+    cachedFrameAspect=nil
     for i,a in ipairs(item.motions) do
         if a.instant then apply(item,a,1);item.retired[i]=true end
+    end
+    while item.first_active<=#item.motions and item.retired[item.first_active] do
+        item.first_active=item.first_active+1
     end
     if item.has_skew and (item.skewX~=0 or item.skewY~=0) then syncSkew(item) end
 end
@@ -326,6 +387,8 @@ function NativeUiMotion.Stop(module)
     for _,item in ipairs(NativeUiMotion.items) do
         if item.module==module then
             for i=1,#item.motions do item.retired[i]=true end
+            item.first_active=#item.motions+1
+            item.motions_done=true
         end
     end
 end
@@ -333,11 +396,21 @@ function NativeUiMotion.Reset()
     NativeUiMotion._all_done=false
     NativeUiMotion._actions_done=false
     NativeUiMotion._prelude={}
+    cachedFrameAspect=nil
     for _,item in ipairs(NativeUiMotion.items) do
         item.all_done=false
         item.motions_done=false
-        for name,value in pairs(item.base) do item.module[name]=value end
+        item.loop_only=false;item._paused_inactive=false
+        item._cx=nil;item._cy=nil;item._cw=nil;item._ch=nil;item._crot=nil
+        item._calpha_byte=nil;item._calpha_pct=nil;item._last_fs_tok=nil;item._skew_dirty=true
+        item.geom_ver=(item.geom_ver or 0)+1
+        for name,value in pairs(item.base) do
+            if not (name=='Alpha' and item.plane_ui) then item.module[name]=value end
+        end
         for idx,graphic in ipairs(item.graphics) do
+            if item.can_cull_zero and item.base_enabled[idx] and graphic.enabled~=true then
+                graphic.enabled=true
+            end
             local color=graphic.color;local bc=item.base_colors[idx]
             if bc then color.r=bc[1];color.g=bc[2];color.b=bc[3] end
             color.a=item.base_alphas[idx];graphic.color=color
@@ -346,9 +419,12 @@ function NativeUiMotion.Reset()
             item.module.Width=item.base.Width*NativeUiFrames.Ratio(item.frames,'width')
             item.module.Height=item.base.Height*NativeUiFrames.Ratio(item.frames,'height')
         end
-        item.states={};item.retired={};item.last=nil;item.last_live=nil;item.sys0=nil;item.sys_last=nil;item.skewX=0;item.skewY=0
+        item.states={};item.retired={};item.first_active=1;item.last=nil;item.last_live=nil;item.sys0=nil;item.sys_last=nil;item.skewX=0;item.skewY=0
         for i,a in ipairs(item.motions) do
             if a.instant then apply(item,a,1);item.retired[i]=true end
+        end
+        while item.first_active<=#item.motions and item.retired[item.first_active] do
+            item.first_active=item.first_active+1
         end
         if item.has_skew then syncSkew(item) end
     end
@@ -361,7 +437,24 @@ local function stepMotionFrame(tPrelude,tLive,sys)
     local actionsDone=allDone
     for _,item in ipairs(NativeUiMotion.items) do
         if not item.all_done then
+            if item.frames then
+                local tok=item.frames.drawn or item.frames.index
+                if tok~=item._last_fs_tok then
+                    item._last_fs_tok=tok
+                    item._cw=nil;item._ch=nil
+                    if item.has_skew then item._skew_dirty=true end
+                end
+            end
             if not item.motions_done then
+                local skipInactive=false
+                if item.loop_only and item.go and item.go.activeInHierarchy==false then
+                    item._paused_inactive=true
+                    skipInactive=true
+                elseif item._paused_inactive then
+                    item._paused_inactive=false
+                    item.last=nil;item.last_live=nil;item.sys_last=nil
+                end
+                if not skipInactive then
                 local tSys
                 if item.has_sys then
                     if sys~=nil then
@@ -376,12 +469,16 @@ local function stepMotionFrame(tPrelude,tLive,sys)
                 local sysChanged=item.has_sys and item.sys_last~=tSys
                 if preludeChanged or liveChanged or sysChanged then
                     local pending=false
-                    for i,a in ipairs(item.motions) do
+                    local loopOnly=true
+                    local firstIdx=item.first_active or 1
+                    local nMotions=#item.motions
+                    for i=firstIdx,nMotions do
                         if not item.retired[i] then
+                            local a=item.motions[i]
                             local isSys=a.clock=='system'
                             local usePrelude=not isSys and isPurePreludeAction(a)
                             if usePrelude and liveChanged then
-                                for j=i+1,#item.motions do
+                                for j=i+1,nMotions do
                                     local b=item.motions[j]
                                     if not item.retired[j] and not b.clock and not isPurePreludeAction(b) and tLive>=b.start then
                                         usePrelude=false;break
@@ -398,12 +495,20 @@ local function stepMotionFrame(tPrelude,tLive,sys)
                                 end
                                 if live then apply(item,a,percent(a,mt)) end
                             end
-                            if not item.retired[i] then pending=true end
+                            if not item.retired[i] then
+                                pending=true
+                                if not ((a.repeats==-1 or a.repeats>=1000) and item.states[i]==1) then
+                                    loopOnly=false
+                                end
+                            end
                         end
                     end
+                    while firstIdx<=nMotions and item.retired[firstIdx] do firstIdx=firstIdx+1 end
+                    item.first_active=firstIdx
                     item.last=tPrelude
                     item.last_live=tLive
                     if item.has_sys then item.sys_last=tSys end
+                    item.loop_only=pending and loopOnly
                     if not pending then
                         item.motions_done=true
                         if not (item.has_skew and (item.skew_wrap or item.skewX~=0 or item.skewY~=0)) then
@@ -411,8 +516,11 @@ local function stepMotionFrame(tPrelude,tLive,sys)
                         end
                     end
                 end
+                end
             end
-            if item.has_skew and (item.skew_wrap or item.skewX~=0 or item.skewY~=0) then syncSkew(item) end
+            if item.has_skew and item._skew_dirty and (item.skew_wrap or item.skewX~=0 or item.skewY~=0) then
+                syncSkew(item)
+            end
             if not item.motions_done then actionsDone=false end
             if not item.all_done then allDone=false end
         end
@@ -424,7 +532,7 @@ function NativeUiMotion.SyncSkews()
     local U=CS and CS.UnityEngine
     local time=U and U.Time
     local fc=time and time.frameCount
-    if fc~=nil and (NativeUiNumber and (NativeUiNumber._dirty or 0)<=0) and (fc%15)~=0 then return end
+    if fc~=nil and (NativeUiNumber and (NativeUiNumber._dirty or 0)<=0) and (fc%60)~=0 then return end
     for _,item in ipairs(NativeUiMotion.items) do
         if item.has_skew and (item.skew_wrap or item.skewX~=0 or item.skewY~=0) then syncSkew(item) end
     end
@@ -435,6 +543,7 @@ function NativeUiMotion.Update(time,sys_time,playing,loaded)
         NativeUiMotion.SyncSkews()
         return
     end
+    cachedFrameAspect=nil
     local tPrelude,flush0=preludeEffectiveTime(time,sys_time,playing,loaded)
     local p=NativeUiMotion._prelude
     local rawLive=math.modf(time)
@@ -443,4 +552,5 @@ function NativeUiMotion.Update(time,sys_time,playing,loaded)
     local sys=(sys_time~=nil and (loaded~=false or playing==true)) and math.modf(sys_time) or nil
     if flush0~=nil then stepMotionFrame(flush0,math.min(0,tLive),sys) end
     stepMotionFrame(tPrelude,tLive,sys)
+end
 end

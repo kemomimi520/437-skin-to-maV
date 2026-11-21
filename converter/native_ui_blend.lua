@@ -4,7 +4,8 @@ local NativeUiBlend={}
 local dstBlendMaterial
 function NativeUiBlend.Material(blend)
     if blend~=2 then return nil end
-    if dstBlendMaterial then return dstBlendMaterial end
+    if dstBlendMaterial and not (dstBlendMaterial.Equals and dstBlendMaterial:Equals(nil)) then return dstBlendMaterial end
+    dstBlendMaterial=nil
     local U=CS.UnityEngine
     local shader=assert(U.Shader.Find('Live2D/Live2D PremultipliedAlpha'),
         'Ma Skin Bridge: Live2D/Live2D PremultipliedAlpha shader missing')

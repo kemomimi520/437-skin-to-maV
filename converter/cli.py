@@ -21,19 +21,16 @@ def main(argv=None):
     try:
         if args.source.is_file() and args.source.suffix.lower()=='.msz':
             from .msz import convert_msz
-            import shutil
-            generated=convert_msz(args.source)
+            generated=convert_msz(args.source,output=args.output)
             packages=list(generated) if isinstance(generated,(list,tuple)) else [generated]
-            if args.output is not None:
-                moved=[]
-                for item in packages:
-                    target=args.output/item.name if (len(packages)>1 or args.output.is_dir() or args.output.suffix.lower()!='.msp') else args.output
-                    if target.resolve()!=item.resolve():
-                        target.parent.mkdir(parents=True,exist_ok=True)
-                        shutil.move(str(item),str(target))
-                        item=target
-                    moved.append(item)
-                packages=moved
+            payload={'source':str(args.source),'package':str(packages[0]),'free':False}
+            if len(packages)>1:payload['packages']=[str(p) for p in packages]
+            print(json.dumps(payload,ensure_ascii=False))
+            return 0
+        if args.source.is_dir() and not args.draft and not args.preview and args.keys=='all' and args.ratio is None and args.ui_rounding_height is None and args.native_font_bank is None:
+            from .msz import convert_skin_folder
+            generated=convert_skin_folder(args.source,output=args.output)
+            packages=list(generated) if isinstance(generated,(list,tuple)) else [generated]
             payload={'source':str(args.source),'package':str(packages[0]),'free':False}
             if len(packages)>1:payload['packages']=[str(p) for p in packages]
             print(json.dumps(payload,ensure_ascii=False))

@@ -6,6 +6,9 @@ local NativeUiSampling={sprites={}}
 function NativeUiSampling.Sprite(file)
     local U=CS.UnityEngine
     local sprite=NativeUiSampling.sprites[file]
+    if sprite and sprite.Equals and sprite:Equals(nil) then
+        sprite=nil;NativeUiSampling.sprites[file]=nil
+    end
     if not sprite then
         sprite=CS.Malody.Scene.Play.Skin.SkinRuntime.instance:GetTexture(file)
         assert(sprite,'Original native texture loader omitted source UI image')

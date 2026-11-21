@@ -11,6 +11,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 DEFAULT_STAGE = ROOT / 'output/.public-export-repo'
 PUBLIC_REMOTE = 'public'
 PUBLIC_REPO_SLUG = 'kemomimi520/437-skin-to-maV'
@@ -21,15 +23,16 @@ ROOT_FILES = (
     'README.md',
     'requirements.txt',
     'ma_skin_bridge.py',
-    'Ma Skin Bridge.pyw',
 )
 
 PUBLIC_GITIGNORE = """__pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+build/
 output/
 dist/
+*.spec
 *.msp
 *.msz
 *.log
@@ -37,15 +40,6 @@ dist/
 .env.*
 project.local.json
 """
-
-PUBLIC_CMD = (
-    "@echo off\r\n"
-    "if exist \"%~dp0runtime\\pythonw.exe\" (\r\n"
-    "  start \"\" \"%~dp0runtime\\pythonw.exe\" \"%~dp0Ma Skin Bridge.pyw\" %*\r\n"
-    ") else (\r\n"
-    "  start \"\" pythonw \"%~dp0Ma Skin Bridge.pyw\" %*\r\n"
-    ")\r\n"
-)
 
 PUBLIC_TEST_FILES = (
     'tests/test_public_smoke.py',
@@ -64,7 +58,7 @@ PUBLIC_TEST_FILES = (
 )
 
 PUBLIC_TOOLS = (
-    'tools/build_portable.py',
+    'tools/build_exe.py',
     'tools/local_paths.py',
     'tools/native_package_input.py',
     'tools/sync_public_repo.py',
@@ -97,25 +91,31 @@ def _ensure_stage_clean(stage: Path) -> None:
 def stage_public_tree(stage: Path) -> dict:
     _ensure_stage_clean(stage)
 
-    # 1. Root files & launcher
+    # 1. Clean root files (no redundant .cmd or .pyw wrappers)
     for rel in ROOT_FILES:
         src = ROOT / rel
         if not src.is_file():
             raise FileNotFoundError(f'Missing required public root file: {rel}')
         shutil.copy2(src, stage / rel)
     (stage / '.gitignore').write_text(PUBLIC_GITIGNORE, encoding='utf-8')
-    (stage / 'MSZ转MSP.cmd').write_bytes(PUBLIC_CMD.encode('ascii'))
 
-    # 2. All tracked converter/ files (excluding __pycache__)
-    tracked_converter = _git(ROOT, 'ls-files', '-z', 'converter/').split('\0')
-    for rel in tracked_converter:
+    # 2. All converter/ source files (tracked + active .py/.lua modules, excluding __pycache__ and build artifacts)
+    tracked_converter = set(p for p in _git(ROOT, 'ls-files', '-z', 'converter/').split('\0') if p)
+    for src in (ROOT / 'converter').rglob('*'):
+        if src.is_file() and src.suffix.lower() in ('.py', '.lua') and '__pycache__' not in src.parts:
+            tracked_converter.add(src.relative_to(ROOT).as_posix())
+    for rel in sorted(tracked_converter):
         if not rel or '__pycache__' in Path(rel).parts:
+            continue
+        src = ROOT / rel
+        if not src.is_file() or src.suffix.lower() in ('.pdb', '.lib'):
             continue
         dst = stage / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / rel, dst)
+        shutil.copy2(src, dst)
 
-    # 3. Runtime assets in converter/data/ (excluding dev debug symbols .pdb/.lib)
+    # 3. Runtime assets in converter/data/ (slimmed: metadata-only font bank & runtime legacy assets)
+    from tools.build_exe import stage_slim_font_bank, stage_slim_legacy_resources
     data_dst = stage / 'converter/data'
     data_dst.mkdir(parents=True, exist_ok=True)
     pb_src = ROOT / 'analysis/malody-v/recovered_skin.descriptor.pb'
@@ -126,12 +126,12 @@ def stage_public_tree(stage: Path) -> dict:
     leg_src = ROOT / 'analysis/malody-4.3.7/resources'
     if not leg_src.is_dir():
         leg_src = ROOT / 'converter/data/legacy'
-    shutil.copytree(leg_src, data_dst / 'legacy', dirs_exist_ok=True)
+    stage_slim_legacy_resources(leg_src, data_dst / 'legacy')
 
     font_src = ROOT / 'analysis/malody-4.3.7/native-font-cache/sourcehan24-r2'
     if not font_src.is_dir():
         font_src = ROOT / 'converter/data/native-font-bank'
-    shutil.copytree(font_src, data_dst / 'native-font-bank', dirs_exist_ok=True)
+    stage_slim_font_bank(font_src, data_dst / 'native-font-bank')
 
     for name in ('legacy-font.otf', 'freetype250.dll', 'FreeType-LICENSE.txt', 'SourceHan-LICENSE.txt'):
         src = ROOT / 'converter/data' / name
@@ -142,10 +142,12 @@ def stage_public_tree(stage: Path) -> dict:
     # 4. Curated user-facing docs
     docs_dst = stage / 'docs'
     docs_dst.mkdir(parents=True, exist_ok=True)
-    if (ROOT / 'docs/STATUS.md').is_file():
-        shutil.copy2(ROOT / 'docs/STATUS.md', docs_dst / 'STATUS.md')
+    for doc_name in ('STATUS.md', 'usage.md'):
+        doc_src = ROOT / 'docs' / doc_name
+        if doc_src.is_file():
+            shutil.copy2(doc_src, docs_dst / doc_name)
 
-    # 5. Selected unit tests & public helper scripts (keep reverse-engineering internals private)
+    # 5. Selected unit tests & public build scripts (keep reverse-engineering internals private)
     for rel in (*PUBLIC_TEST_FILES, *PUBLIC_TOOLS):
         src = ROOT / rel
         if src.is_file():
@@ -171,34 +173,40 @@ def stage_public_tree(stage: Path) -> dict:
 
 
 def push_public_repo(stage: Path, remote_url: str, branch: str, message: str, *, push: bool) -> dict:
-    # Preserve clean incremental commits on top of existing remote public branch
-    # without inheriting the private repo's historical commits.
     _git(stage, 'init', '-b', branch)
     name = _git(ROOT, 'config', 'user.name').strip() or 'kemomimi520'
     email = _git(ROOT, 'config', 'user.email').strip() or '184949760+kemomimi520@users.noreply.github.com'
     _git(stage, 'config', 'user.name', name)
     _git(stage, 'config', 'user.email', email)
+    _git(stage, 'config', 'http.postBuffer', '524288000')
+    _git(stage, 'config', 'http.version', 'HTTP/1.1')
     _git(stage, 'remote', 'add', 'public', remote_url)
     fetch = subprocess.run(
-        ['git', 'fetch', 'public', branch],
+        ['git', 'fetch', '--filter=blob:none', '--depth=1', 'public', branch],
         cwd=str(stage),
         text=True,
         capture_output=True,
     )
-    if fetch.returncode == 0:
-        _git(stage, 'reset', '--soft', 'FETCH_HEAD')
     _git(stage, 'add', '-A')
-    status = _git(stage, 'status', '--short')
+    tree_sha = _git(stage, 'write-tree').strip()
     committed = False
-    if status.strip():
-        _git(stage, 'commit', '-m', message)
+    if fetch.returncode == 0:
+        parent_sha = _git(stage, 'rev-parse', 'FETCH_HEAD').strip()
+        parent_tree = _git(stage, 'rev-parse', 'FETCH_HEAD^{tree}').strip()
+        if tree_sha != parent_tree:
+            commit_full = _git(stage, 'commit-tree', tree_sha, '-p', parent_sha, '-m', message).strip()
+            _git(stage, 'update-ref', f'refs/heads/{branch}', commit_full)
+            committed = True
+        else:
+            _git(stage, 'update-ref', f'refs/heads/{branch}', parent_sha)
+    else:
+        commit_full = _git(stage, 'commit-tree', tree_sha, '-m', message).strip()
+        _git(stage, 'update-ref', f'refs/heads/{branch}', commit_full)
         committed = True
     commit_sha = _git(stage, 'rev-parse', '--short', 'HEAD').strip()
     if push:
         _git(
             stage,
-            '-c', 'http.postBuffer=524288000',
-            '-c', 'http.version=HTTP/1.1',
             'push', 'public', f'HEAD:{branch}',
             capture=False,
         )
@@ -210,10 +218,9 @@ def main():
     parser.add_argument('--stage', type=Path, default=DEFAULT_STAGE)
     parser.add_argument('--remote-url', default=f'https://github.com/{PUBLIC_REPO_SLUG}.git')
     parser.add_argument('--branch', default='main')
-    parser.add_argument('--message', default='Sync latest Malody-Skin-Bridge release')
+    parser.add_argument('--message', default='Sync latest 437-skin-to-maV release')
     parser.add_argument('--push', action='store_true', help='Push clean export commit to public remote')
-    parser.add_argument('--release-tag', help='Create or update GitHub release on public repo with clean portable zip')
-    parser.add_argument('--release-zip', type=Path, default=ROOT / 'output/Ma-Skin-Bridge-0.3.0-dev8-win-x64.zip')
+    parser.add_argument('--release-tag', help='Create or update GitHub release on public repo with standalone exe')
     args = parser.parse_args()
 
     staged = stage_public_tree(args.stage.resolve())
@@ -221,10 +228,8 @@ def main():
     result['git'] = push_public_repo(args.stage.resolve(), args.remote_url, args.branch, args.message, push=args.push)
 
     if args.release_tag:
-        subprocess.run(
-            [sys.executable, str(ROOT / 'tools/build_portable.py'), '--refresh', '--zip', str(args.release_zip)],
-            check=True,
-        )
+        from tools.build_exe import build_exe
+        exe_path = build_exe()
         repo_flag = PUBLIC_REPO_SLUG
         exists = subprocess.run(
             ['gh', 'release', 'view', args.release_tag, '--repo', repo_flag],
@@ -232,21 +237,21 @@ def main():
         )
         if exists.returncode == 0:
             subprocess.run(
-                ['gh', 'release', 'upload', args.release_tag, str(args.release_zip), '--clobber', '--repo', repo_flag],
+                ['gh', 'release', 'upload', args.release_tag, str(exe_path), '--clobber', '--repo', repo_flag],
                 check=True,
             )
         else:
             notes = (ROOT / 'docs/STATUS.md').read_text(encoding='utf-8') if (ROOT / 'docs/STATUS.md').is_file() else args.message
             subprocess.run(
                 [
-                    'gh', 'release', 'create', args.release_tag, str(args.release_zip),
+                    'gh', 'release', 'create', args.release_tag, str(exe_path),
                     '--repo', repo_flag,
-                    '--title', f'Ma Skin Bridge {args.release_tag}',
+                    '--title', f'437-skin-to-maV {args.release_tag}',
                     '--notes', notes,
                 ],
                 check=True,
             )
-        result['release'] = {'tag': args.release_tag, 'zip': str(args.release_zip)}
+        result['release'] = {'tag': args.release_tag, 'exe': str(exe_path)}
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

@@ -44,7 +44,8 @@ function NativeUiNumber.Bind(module,entry)
         -- JudgeFactory type=2 writes Text from its own per-grade counter. The
         -- native provider refreshes its child pool on a later Unity pass, so
         -- inferring text from the pool can observe stale glyphs.
-        managed_by_judge=entry.managed_by_judge==true,text='0'}
+        managed_by_judge=entry.managed_by_judge==true,text='0',layout_ver=0}
+    entry.number_state=item
     NativeUiNumber.items[#NativeUiNumber.items+1]=item
     NativeUiNumber.by_handle[item.handle]=item
 end
@@ -72,7 +73,7 @@ function NativeUiNumber.Update()
                 local image=go:GetComponent(typeof(U.UI.Image))
                 if image then pool[#pool+1]={go=go,image=image,rect=image.rectTransform} end
             end
-            item.pool=pool;item.pool_count=childCount;item.last_key=nil
+            item.pool=pool;item.pool_count=childCount;item.last_key=nil;item.layout_ver=(item.layout_ver or 0)+1
         end
         local images=item.images_buf;if not images then images={};item.images_buf=images end
         local chars=item.chars_buf;if not chars then chars={};item.chars_buf=chars end
@@ -139,6 +140,7 @@ function NativeUiNumber.Update()
                     end
                 end
                 item.last_key=key
+                item.layout_ver=(item.layout_ver or 0)+1
             end
             item.last_count=count;item.last_mask=activeMask
         end

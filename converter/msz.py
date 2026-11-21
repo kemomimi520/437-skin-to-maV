@@ -14,7 +14,7 @@ import sys
 import tempfile
 import zipfile
 
-from .common import ROOT, font_bank, lua, skin_class, skin_info_payload
+from .common import FROZEN, ROOT, font_bank, lua, skin_class, skin_info_payload
 from .mui import parse,is_key_scene_definition
 from .contracts import audit as audit_contracts
 from .output_contract import require_native_key_backend, validate_native_key_package
@@ -39,17 +39,21 @@ def check_output(path):
     destination = path.resolve()
     # Local configured boundaries also apply if an executable moved.
     protected = []
-    settings = ROOT / 'project.local.json'
-    if not settings.is_file() and ROOT.parent.name == 'dist':
-        settings = ROOT.parent.parent / 'project.local.json'
-    if settings.is_file():
+    candidates = [ROOT / 'project.local.json']
+    if FROZEN:
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend([exe_dir / 'project.local.json', exe_dir.parent / 'project.local.json'])
+    elif ROOT.parent.name == 'dist':
+        candidates.append(ROOT.parent.parent / 'project.local.json')
+    settings = next((c for c in candidates if c.is_file()), None)
+    if settings is not None:
         paths = json.loads(settings.read_text(encoding='utf-8'))
         protected.extend(Path(paths[k]) for k in ('legacy', 'mav') if paths.get(k))
     if any(destination == p.resolve() or destination.is_relative_to(p.resolve()) for p in protected):
-        raise ValueError('MSZ 位于原游戏安装目录内，不能在此生成文件；请把 MSZ 放到普通文件夹后拖入')
+        raise ValueError('输入位于原游戏安装目录内，不能在此生成文件；请先放到普通文件夹后再拖入')
     for parent in destination.parents:
         if (parent / 'malody.exe').is_file() or ((parent / 'Malody V.exe').is_file() and (parent / 'GameAssembly.dll').is_file()):
-            raise ValueError('不能在原游戏安装目录内生成文件，请把 MSZ 放到普通文件夹后拖入')
+            raise ValueError('不能在原游戏安装目录内生成文件，请先放到普通文件夹后再拖入')
 
 
 def extract_skin(source, destination):
@@ -385,12 +389,12 @@ def _assemble_single_key_package(branch_entries, package, keys, input_name, inpu
             if value not in combined.disabled:combined.disabled.append(value)
         branch_cfg=None
         if (folder/'native_ui.json').is_file():
+            handle_renames={module.meta.desc:prefix+module.meta.desc for module in entry.modules}
             branch=rewrite_native_ui_resources(json.loads((folder/'native_ui.json').read_text(encoding='utf-8')),renames)
+            branch=rewrite_native_ui_handles(branch,handle_renames)
             branch_cfg={key:value for key,value in branch.items() if key not in ('entries','configs')}
             for row in branch.get('entries',[]):
-                clone_row=copy.deepcopy(row)
-                clone_row['handle']=prefix+clone_row['handle']
-                data['entries'].append(clone_row)
+                data['entries'].append(copy.deepcopy(row))
             ui_branches.append(index)
         configurations.append((platform,platform_id,aspect_conds,prefix,entry.meta.key,branch_cfg))
         reports.append(report)
@@ -506,6 +510,11 @@ def compile_normal_packages(skin, counts, base, *, input_name, input_sha256, pro
                             clone_entry=skin_type();clone_entry.CopyFrom(src_entry)
                             kept.append((k,p,aspect_conds,aspect_tag,f,copy.deepcopy(src_r),clone_entry,u3d))
             rows=kept
+        rem_keys=sorted({r[0] for r in rows})
+        if len(rem_keys)==1:
+            single_entries=[(p,1 if p=='windows' else 3,conds,tag,f,r,e) for _,p,conds,tag,f,r,e,_ in rows]
+            pkg=_assemble_single_key_package(single_entries,base/'native-package',rem_keys[0],input_name,input_sha256,basic_script=basic_script)
+            return [('',pkg)]
         pkg=assemble_native_branches([(k,p,conds,tag,f,r) for k,p,conds,tag,f,r,_,_ in rows],base/'native-package',
             input_name=input_name,input_sha256=input_sha256)
         return [('',pkg)]
@@ -607,6 +616,36 @@ def rewrite_native_ui_resources(value, replacements):
     return value
 
 
+def rewrite_native_ui_handles(data, handle_renames):
+    """Rewrite only explicit module-handle fields without touching config keywords."""
+    if not isinstance(data,dict) or not handle_renames:return copy.deepcopy(data)
+    out=copy.deepcopy(data)
+    for entry in out.get('entries',()):
+        if isinstance(entry,dict):
+            h=entry.get('handle')
+            if isinstance(h,str) and h in handle_renames:
+                entry['handle']=handle_renames[h]
+            jc=entry.get('source_judge_counter')
+            if isinstance(jc,dict):
+                nh=jc.get('number_handle')
+                if isinstance(nh,str) and nh in handle_renames:
+                    jc['number_handle']=handle_renames[nh]
+    for hs in out.get('hitsounds',()):
+        if isinstance(hs,dict):
+            h=hs.get('handle')
+            if isinstance(h,str) and h in handle_renames:
+                hs['handle']=handle_renames[h]
+    for cfg in out.get('configs',()):
+        if isinstance(cfg,dict):
+            m=cfg.get('marker')
+            if isinstance(m,str) and m in handle_renames:
+                cfg['marker']=handle_renames[m]
+            bc=cfg.get('branch_config')
+            if isinstance(bc,dict):
+                cfg['branch_config']=rewrite_native_ui_handles(bc,handle_renames)
+    return out
+
+
 def merge_native_resources(skin, source, destination):
     """Keep referenced resources once, including content-identical frame banks.
 
@@ -681,50 +720,134 @@ def write_package(package, destination):
             raise ValueError('MSP 压缩校验失败')
 
 
-def convert_msz(source, progress=lambda message: None):
+def _normalized_stem(name: str) -> str:
+    stem = name.replace(' ', '_')
+    if stem.endswith('.'):
+        stem = stem[:-1] + '_'
+    return stem or 'skin'
+
+
+def _temp_work_dir():
+    if FROZEN:
+        return tempfile.TemporaryDirectory(prefix='msz-')
+    work = ROOT / 'output'
+    work.mkdir(exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix='msz-', dir=work)
+
+
+def _locate_skin_root(folder: Path):
+    roots = {p.parent for p in folder.rglob('*') if p.is_file() and re.fullmatch(r'script-key-\d+K\.mui', p.name, re.I)}
+    if len(roots) != 1:
+        raise ValueError('目录中未找到 Key 皮肤入口（script-key-*K.mui）' if not roots else '目录包含多个皮肤子目录，无法确定要转换的皮肤')
+    root = roots.pop()
+    counts = sorted({int(p.name.rsplit('-', 1)[1][:-5]) for p in root.iterdir()
+                     if p.is_file() and re.fullmatch(r'script-key-\d+K\.mui', p.name, re.I)})
+    if not counts:
+        raise ValueError('未找到 script-key-*K.mui 入口')
+    return root, counts
+
+
+def _directory_sha256(root: Path) -> str:
+    digest = hashlib.sha256()
+    for p in sorted(root.rglob('*')):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(root).as_posix().encode('utf-8')
+        digest.update(rel + b'\0')
+        digest.update(hashlib.sha256(p.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _resolve_msp_target(default_dir: Path, stem: str, suffix: str, output_opt, total_packages: int) -> Path:
+    if output_opt is None:
+        return default_dir / f'{stem}{suffix}.msp'
+    target = Path(output_opt).resolve()
+    if total_packages > 1 or target.is_dir() or target.suffix.lower() != '.msp':
+        target.mkdir(parents=True, exist_ok=True)
+        return target / f'{stem}{suffix}.msp'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def convert_msz(source, progress=lambda message: None, *, output=None):
     source = Path(source).resolve(strict=True)
     if source.suffix.lower() != '.msz' or not source.is_file():
         raise ValueError('请拖入旧版 .msz 皮肤文件')
     # maV ImportFromFile calculates the Setup path from the MSP basename,
     # while UnzipFileWithName replaces ASCII spaces and a final dot. Both
     # paths must match; preserve the source archive and normalize the output.
-    stem=source.stem.replace(' ','_')
-    if stem.endswith('.'):stem=stem[:-1]+'_'
-    input_sha256=hashlib.sha256(source.read_bytes()).hexdigest()
-    work = ROOT / 'output'
-    work.mkdir(exist_ok=True)
+    stem = _normalized_stem(source.stem)
+    input_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
     progress('正在读取 MSZ…')
-    outputs=[]
-    with tempfile.TemporaryDirectory(prefix='msz-', dir=work) as temporary:
+    outputs = []
+    with _temp_work_dir() as temporary:
         base = Path(temporary)
         extracted = base / 'input'
         extracted.mkdir()
         skin, counts = extract_skin(source, extracted)
         if compile_normal_package is not _DEFAULT_COMPILE_NORMAL_PACKAGE:
-            packages=[('',compile_normal_package(skin,counts,base,input_name=source.name,
-                                                input_sha256=input_sha256,progress=progress))]
+            packages = [('', compile_normal_package(skin, counts, base, input_name=source.name,
+                                                    input_sha256=input_sha256, progress=progress))]
         else:
             packages = compile_normal_packages(skin, counts, base, input_name=source.name,
                                                input_sha256=input_sha256, progress=progress)
-        targets=[]
+        targets = []
         for suffix, package in packages:
-            output = source.with_name(f'{stem}{suffix}.msp')
-            check_output(output)
-            targets.append((output, package))
+            dest = _resolve_msp_target(source.parent, stem, suffix, output, len(packages))
+            check_output(dest)
+            targets.append((dest, package))
         progress('正在生成 MSP…')
-        for output, package in targets:
+        for dest, package in targets:
             # Stage beside the final path for an atomic replacement; never leave a half MSP.
-            descriptor, staged = tempfile.mkstemp(prefix='.' + output.stem + '-', suffix='.tmp', dir=output.parent)
+            descriptor, staged = tempfile.mkstemp(prefix='.' + dest.stem + '-', suffix='.tmp', dir=dest.parent)
             os.close(descriptor)
             try:
                 write_package(package, staged)
-                if hashlib.sha256(source.read_bytes()).hexdigest()!=input_sha256:
+                if hashlib.sha256(source.read_bytes()).hexdigest() != input_sha256:
                     raise ValueError('转换期间 MSZ 内容发生变化，未替换已有 MSP')
-                os.replace(staged, output)
+                os.replace(staged, dest)
             finally:
                 Path(staged).unlink(missing_ok=True)
-            outputs.append(output)
-    return outputs[0] if len(outputs)==1 else outputs
+            outputs.append(dest)
+    return outputs[0] if len(outputs) == 1 else outputs
+
+
+def convert_skin_folder(source, progress=lambda message: None, *, output=None):
+    source = Path(source).resolve(strict=True)
+    if not source.is_dir():
+        raise ValueError('请拖入 4.3.7 皮肤文件夹或 .msz 文件')
+    stem = _normalized_stem(source.name)
+    progress('正在扫描皮肤文件夹…')
+    skin, counts = _locate_skin_root(source)
+    input_sha256 = _directory_sha256(skin)
+    outputs = []
+    with _temp_work_dir() as temporary:
+        base = Path(temporary)
+        packages = compile_normal_packages(skin, counts, base, input_name=source.name,
+                                           input_sha256=input_sha256, progress=progress)
+        targets = []
+        for suffix, package in packages:
+            dest = _resolve_msp_target(source.parent, stem, suffix, output, len(packages))
+            check_output(dest)
+            targets.append((dest, package))
+        progress('正在生成 MSP…')
+        for dest, package in targets:
+            descriptor, staged = tempfile.mkstemp(prefix='.' + dest.stem + '-', suffix='.tmp', dir=dest.parent)
+            os.close(descriptor)
+            try:
+                write_package(package, staged)
+                os.replace(staged, dest)
+            finally:
+                Path(staged).unlink(missing_ok=True)
+            outputs.append(dest)
+    return outputs[0] if len(outputs) == 1 else outputs
+
+
+def convert_input(source, progress=lambda message: None, *, output=None):
+    path = Path(source).resolve(strict=True)
+    if path.is_dir():
+        return convert_skin_folder(path, progress=progress, output=output)
+    return convert_msz(path, progress=progress, output=output)
 
 
 def main(argv=None):

@@ -1,11 +1,14 @@
 """Shared paths, protobuf schema loader, Lua serialization, and font bank lookup."""
 from pathlib import Path
+import math
+import sys
 from google.protobuf import descriptor_pool, message_factory
 
 from .mui import is_key_scene_definition, is_scene_custom, native_integer
 
-ROOT = Path(__file__).resolve().parents[1]
-DATA = Path(__file__).resolve().parent / 'data'
+FROZEN = bool(getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'))
+ROOT = Path(sys._MEIPASS).resolve() if FROZEN else Path(__file__).resolve().parents[1]
+DATA = (ROOT / 'converter/data') if FROZEN else (Path(__file__).resolve().parent / 'data')
 
 
 def skin_class():
@@ -23,6 +26,8 @@ def lua(value):
     if isinstance(value, bool):
         return 'true' if value else 'false'
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f'Non-finite float cannot be serialized to Lua: {value!r}')
         return repr(value)
     if isinstance(value, str):
         return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r') + '"'

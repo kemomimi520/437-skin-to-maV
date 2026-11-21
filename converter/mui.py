@@ -393,7 +393,10 @@ def parse(root: Path, keys: int, ratio=16/9, *, logical_height=720, platform='wi
                 doc.issues.append(Issue("error", "parse", str(error), source))
         active.pop()
     entry = root/f"script-key-{keys}K.mui"
-    if not entry.is_file(): raise ValueError(f"No {keys}K entry in {root.name}")
+    if not entry.is_file():
+        target_cf = f"script-key-{keys}k.mui"
+        entry = next((p for p in root.iterdir() if p.is_file() and p.name.casefold() == target_cf), None)
+    if entry is None or not entry.is_file(): raise ValueError(f"No {keys}K entry in {root.name}")
     read(entry)
     return doc
 
@@ -403,8 +406,9 @@ def pair(doc: Document, element: Element, attr: str, default="0,0", trail=()) ->
     from .position import coordinate
     result=[[0.,0.],[0.,0.]]
     for i,terms in enumerate(program):
+        axis='x' if i==0 else 'y'
         for text in terms:
-            value=coordinate(text,ratio=getattr(doc,'ratio',16/9),logical_height=getattr(doc,'ui_rounding_height',720))
+            value=coordinate(text,ratio=getattr(doc,'ratio',16/9),logical_height=getattr(doc,'ui_rounding_height',720),axis=axis)
             for j in range(2):result[i][j]+=value[j]
     return result
 
@@ -419,8 +423,9 @@ def touch_coordinates(doc: Document, element: Element, attr: str) -> list[list[f
     context=element.numeric_contexts.get(attr,{})
     return [list(coordinate(dict(context,text=value),
         ratio=getattr(doc,'ratio',16/9),
-        logical_height=getattr(doc,'ui_rounding_height',720)))
-        for value in split_values(element.attrs[attr])]
+        logical_height=getattr(doc,'ui_rounding_height',720),
+        axis='x' if idx%2==0 else 'y'))
+        for idx,value in enumerate(split_values(element.attrs[attr]))]
 
 
 def _pair_program(doc,element,attr,default='0,0',trail=(),use_cache=True):

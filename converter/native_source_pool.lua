@@ -31,6 +31,7 @@ local function initNativeSourcePool(data)
         end
         if sourcePool.root and not sourcePool.root:Equals(nil) then U.Object.Destroy(sourcePool.root) end
     end
+    if NativeSourceInput and NativeSourceInput.Reset then NativeSourceInput.Reset() end
     sourcePool=nil;NATIVE_SOURCE_POOL=nil;NATIVE_SOURCE_MEMBERS=nil
     local config=data.source_visual_pool
     if not config then return end
@@ -115,7 +116,7 @@ local function sourcePoolObjects(pool,layer)
         'Invalid source field offset')
     rect.anchoredPosition=U.Vector2(fieldOffset,0)
     rect.localScale=U.Vector3(1,1,1)
-    pool.root=root;pool.template=template;pool.layer=layer
+    pool.root=root;pool.rootTransform=rect;pool.template=template;pool.layer=layer
     if pool.config.motion and pool.config.motion.legacy_play_plane then
         local cameras=U.Object.FindObjectsOfType(typeof(U.Camera),false)
         local mask=1<<layer.gameObject.layer
@@ -473,6 +474,7 @@ local function sourcePoolMove(pool,row,n,current)
             not (state and (state.held or state.hidden)) and
             ((not isHold and n.display_y<=current+pool.config.distance) or
              (isHold and n.end_y<=current+pool.config.distance))
+        canSaveRigid=rigidReady
         local p3=row.p3Rigid
         if rigidReady and p3 and p3.carrier==row.carrier and p3.recipe==recipe and
                 p3.distance==pool.config.distance and p3.chord==row.chord and
@@ -483,19 +485,26 @@ local function sourcePoolMove(pool,row,n,current)
                 return
             end
         end
-        if plane and not plane.default_2d and recipe.legacy_projected and
+        if plane and recipe.legacy_projected and
                 (recipe.factory or 'part3')=='part3' and recipe.start_x and recipe.end_x and
                 row.part3Mesh and NativeSourcePart3Mesh and NativeSourcePart3Mesh.UpdateProjectedFast then
             if hidden then
                 LegacyLifetime.Visibility(pool.lifetime,row.module,false)
                 sourcePart3Visibility(row,false)
             end
+            local rootT=pool.rootTransform or pool.root.transform
             NativeSourcePart3Mesh.UpdateProjectedFast(row,recipe,isHold,headRatio,tail,
-                plane,pool.noteCamera,pool.root.transform)
-            row.p3Rigid=nil
+                plane,pool.noteCamera,rootT)
+            if canSaveRigid and NativeSourcePart3Mesh.Displacement then
+                local dxSpan,dySpan,dzSpan=NativeSourcePart3Mesh.Displacement(pool.noteCamera,rootT,rect,
+                    plane,recipe.start_x-recipe.end_x,recipe.start_y-recipe.end_y,row)
+                row.p3Rigid={carrier=row.carrier,recipe=recipe,distance=pool.config.distance,chord=row.chord,
+                    has_tail=isHold,baseCurrent=current,dxSpan=dxSpan,dySpan=dySpan,dzSpan=dzSpan}
+            else
+                row.p3Rigid=nil
+            end
             return
         end
-        canSaveRigid=rigidReady
         head=headRatio
         if recipe.start_x and recipe.end_x then
             local hx=NativeSourceGeometry.Position(recipe.start_x,recipe.end_x,headRatio)
@@ -553,11 +562,12 @@ local function sourcePoolMove(pool,row,n,current)
         row.part3Layout:UpdateSpriteSize()
     end
     if ownsProjectedMesh then
+        local rootT=pool.rootTransform or pool.root.transform
         NativeSourcePart3Mesh.Update(row,recipe,part3Geometry,resolveUnit(),
-            pool.config.motion.legacy_play_plane,pool.noteCamera,pool.root.transform)
+            pool.config.motion.legacy_play_plane,pool.noteCamera,rootT)
         if canSaveRigid and NativeSourcePart3Mesh.Displacement then
-            local dxSpan,dySpan,dzSpan=NativeSourcePart3Mesh.Displacement(pool.noteCamera,pool.root.transform,rect,
-                pool.config.motion.legacy_play_plane,recipe.start_x-recipe.end_x,recipe.start_y-recipe.end_y)
+            local dxSpan,dySpan,dzSpan=NativeSourcePart3Mesh.Displacement(pool.noteCamera,rootT,rect,
+                pool.config.motion.legacy_play_plane,recipe.start_x-recipe.end_x,recipe.start_y-recipe.end_y,row)
             row.p3Rigid={carrier=row.carrier,recipe=recipe,distance=pool.config.distance,chord=row.chord,
                 has_tail=isHold,baseCurrent=current,dxSpan=dxSpan,dySpan=dySpan,dzSpan=dzSpan}
         else
@@ -572,7 +582,7 @@ local function sourcePoolSlot(pool,module,carrier,lane,n,current)
         local object=CS.UnityEngine.Object.Instantiate(pool.template,pool.root.transform,false)
         object.name='legacy-source-native-note-'..module
         local note=assert(object:GetComponent(typeof(CS.Malody.Scene.Play.Note.PlayNoteKeySkin)))
-        row={object=object,note=note,module=module};pool.slots[module]=row
+        row={object=object,note=note,note_id=note:GetInstanceID(),module=module};pool.slots[module]=row
         if nativeSourceRetainedFactory(scale3Recipes[lane].factory) then
             local ok,layout=pcall(function()
                 return note.body:GetComponent(typeof(CS.Malody.UI.UISpriteRect))
@@ -587,6 +597,7 @@ local function sourcePoolSlot(pool,module,carrier,lane,n,current)
     -- allocation. It is not merely a restore step for reused visual slots.
     row.cached_depth=nil
     row.fast_ready_ver=nil
+    row.rigid_style_ver=nil
     row.slot_ver=(row.slot_ver or 0)+1
     local recipe=scale3Recipes[lane]
     row.chord=n.chord==true
@@ -618,7 +629,7 @@ local function sourcePoolSlot(pool,module,carrier,lane,n,current)
     row.note:UpdateObject()
     NATIVE_SOURCE_POOL.cpp_updates=NATIVE_SOURCE_POOL.cpp_updates+1
     if nativeSourcePart3Factory(recipe.factory) and nativePart3MeshAvailable(row) then
-        NativeSourcePart3Mesh.Ensure(row,recipe,n.endtime>n.time,pool.root.transform)
+        NativeSourcePart3Mesh.Ensure(row,recipe,n.endtime>n.time,pool.rootTransform or pool.root.transform)
     end
     sourcePoolMove(pool,row,n,current)
     local sourceHeight
@@ -741,9 +752,39 @@ local function sourcePoolMembers(pool,frame)
     for _,entry in ipairs(frame.drawables) do
         local n=entry.note;local row=pool.slots[entry.module]
         rows[#rows+1]=string.format('{"module":%d,"nid":%d,"lane":%d,"id":%d,"time":%.17g,"endtime":%.17g,"head_y":%.17g,"tail_y":%.17g,"chord":%s}',
-            entry.module,n.nid,n.lane,row.note:GetInstanceID(),n.time,n.endtime,n.display_y,n.end_y,row.chord and 'true' or 'false')
+            entry.module,n.nid,n.lane,row.note_id or row.note:GetInstanceID(),n.time,n.endtime,n.display_y,n.end_y,row.chord and 'true' or 'false')
     end
     NATIVE_SOURCE_MEMBERS='['..table.concat(rows,',')..']'
+end
+local function buildPreloadedPoolState(pool,input)
+    local scroll=LegacyScroll.Build(input)
+    local byStart,byCarrier={},{}
+    for _,n in pairs(scroll.notes) do
+        -- 437's source clock truncates to integer ms; a real MC native
+        -- carrier can retain fractional offsets. Index its identity by
+        -- the ORIGINAL carrier offset, never by a source visual time.
+        local carrier=input.carriers[n.nid]
+        local start=n._carrier_start
+        if start==nil then start=NativeSourceInput.Get(carrier,'get_StartOffset') end
+        local bucket=byStart[start] or {};byStart[start]=bucket;bucket[#bucket+1]=n
+        byCarrier[sourceCarrierId(carrier)]=n
+    end
+    local lifetime=LegacyLifetime.New(scroll,pool.config.distance,pool.config.judge_ahead)
+    return {input=input,scroll=scroll,byStart=byStart,byCarrier=byCarrier,lifetime=lifetime}
+end
+local function preloadNativeSourcePool()
+    local pool=sourcePool
+    if not pool or pool.input or pool.preloaded then return end
+    if not (NativeSourceInput and NativeSourceInput.Preload) then return end
+    if NativeSourcePart3Mesh and NativeSourcePart3Mesh.Warmup then NativeSourcePart3Mesh.Warmup() end
+    local ok,layers=pcall(function()
+        return CS.UnityEngine.Object.FindObjectsOfType(typeof(CS.Malody.Play.NoteLayer),false)
+    end)
+    if not (ok and layers and layers.Length==1) then return end
+    local input=NativeSourceInput.Preload(layers[0])
+    if not input then return end
+    local okBuild,pre=pcall(buildPreloadedPoolState,pool,input)
+    if okBuild and pre then pool.preloaded=pre end
 end
 local function updateNativeSourcePool()
     local pool=sourcePool
@@ -752,20 +793,21 @@ local function updateNativeSourcePool()
         local U=CS.UnityEngine
         local layers=U.Object.FindObjectsOfType(typeof(CS.Malody.Play.NoteLayer),false)
         assert(layers.Length==1,'Source visuals require one original NoteLayer')
-        pool.input=NativeSourceInput.Read(layers[0])
-        if not pool.input then return end
-        pool.scroll=LegacyScroll.Build(pool.input)
-        pool.byStart={};pool.byCarrier={}
-        for _,n in pairs(pool.scroll.notes) do
-            -- 437's source clock truncates to integer ms; a real MC native
-            -- carrier can retain fractional offsets. Index its identity by
-            -- the ORIGINAL carrier offset, never by a source visual time.
-            local carrier=pool.input.carriers[n.nid]
-            local start=NativeSourceInput.Get(carrier,'get_StartOffset')
-            local bucket=pool.byStart[start] or {};pool.byStart[start]=bucket;bucket[#bucket+1]=n
-            pool.byCarrier[sourceCarrierId(carrier)]=n
+        local input=NativeSourceInput.Read(layers[0])
+        if not input then
+            if not pool.preloaded then preloadNativeSourcePool() end
+            return
         end
-        pool.lifetime=LegacyLifetime.New(pool.scroll,pool.config.distance,pool.config.judge_ahead)
+        if pool.preloaded and pool.preloaded.input==input then
+            local pre=pool.preloaded;pool.preloaded=nil
+            pool.input=pre.input;pool.scroll=pre.scroll
+            pool.byStart=pre.byStart;pool.byCarrier=pre.byCarrier;pool.lifetime=pre.lifetime
+        else
+            pool.preloaded=nil
+            local pre=buildPreloadedPoolState(pool,input)
+            pool.input=pre.input;pool.scroll=pre.scroll
+            pool.byStart=pre.byStart;pool.byCarrier=pre.byCarrier;pool.lifetime=pre.lifetime
+        end
         sourcePoolObjects(pool,layers[0])
         -- Other Mods retain the original per-object visual update path;
         -- their alpha/appearance semantics are not assumed affine.
@@ -821,7 +863,7 @@ local function updateNativeSourcePool()
             NATIVE_SOURCE_POOL.updates=NATIVE_SOURCE_POOL.updates+1
         end
     end
-    if #frame.events>0 or not pool.members then sourcePoolMembers(pool,frame);pool.members=true end
+    if NATIVE_SOURCE_DEBUG_MEMBERS and (#frame.events>0 or not pool.members) then sourcePoolMembers(pool,frame);pool.members=true end
     local stats=NATIVE_SOURCE_POOL
     stats.frames=stats.frames+1;stats.visible=visible;stats.active=#frame.active
     stats.judge_time=judgeTime;stats.display_time=displayTime;stats.source_y=frame.display_y

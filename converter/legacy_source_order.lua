@@ -134,8 +134,36 @@ function UnityBridge.LegacySourceOrder(chart,notes,nativeMods)
             sourceNotes[#sourceNotes+1]={beat=start,note=note}
         end
     end
-    local ok,root=pcall(function() return CS.Newtonsoft.Json.Linq.JObject.Parse(text) end)
-    if ok and root~=nil then
+    local parsedOk,parsed=pcall(parseMcJson,text)
+    if parsedOk and type(parsed)=='table' and type(parsed.note)=='table' then
+        local array=parsed.note
+        local count=#array
+        assert(count<=100000,'Ma Skin Bridge: invalid MC source array size')
+        local function beat(tbl)
+            assert(type(tbl)=='table' and #tbl==3,'Ma Skin Bridge: invalid MC beat array')
+            local a=assert(tonumber(tbl[1]),'Ma Skin Bridge: nonnumeric MC beat')
+            local b=assert(tonumber(tbl[2]),'Ma Skin Bridge: nonnumeric MC beat')
+            local c=assert(tonumber(tbl[3]),'Ma Skin Bridge: nonnumeric MC beat')
+            return {a,b,c}
+        end
+        for i=1,count do
+            local row=assert(type(array[i])=='table' and array[i],'Ma Skin Bridge: incomplete MC source note array')
+            local isSample=row.type~=nil and assert(tonumber(row.type),'Ma Skin Bridge: nonnumeric MC note type')==1
+            if row.column~=nil and not isSample then
+                local col=assert(tonumber(row.column),'Ma Skin Bridge: nonnumeric MC column')
+                local start=beat(row.beat)
+                local finish=row.endbeat~=nil and beat(row.endbeat) or nil
+                recordRow(i-1,col,start,finish)
+            end
+        end
+    else
+        local ok,root=pcall(function() return CS.Newtonsoft.Json.Linq.JObject.Parse(text) end)
+        if not (ok and root~=nil) then
+            if parsedOk then
+                error('Ma Skin Bridge: original MC note array missing')
+            end
+            error(parsed)
+        end
         -- This player strips GetValue and xLua does not expose JObject's string
         -- indexer. The shipped public TryGetValue/out and linked JToken siblings
         -- survive; do not enable private access or synthesize replacement JSON.
@@ -145,9 +173,11 @@ function UnityBridge.LegacySourceOrder(chart,notes,nativeMods)
             if methods[i].Name=='TryGetValue' and methods[i]:GetParameters().Length==2 then lookup=methods[i] end
         end
         assert(lookup,'Ma Skin Bridge: public MC JSON lookup unavailable')
+        local values=CS.System.Array.CreateInstance(typeof(CS.System.Object),2)
+        local defaultFlags=CS.System.Reflection.BindingFlags.Default
         local function member(object,name)
-            local values=CS.System.Array.CreateInstance(typeof(CS.System.Object),2);values[0]=name
-            local found=lookup:Invoke(object,CS.System.Reflection.BindingFlags.Default,nil,values,nil)
+            values[0]=name;values[1]=nil
+            local found=lookup:Invoke(object,defaultFlags,nil,values,nil)
             return CS.System.Convert.ToBoolean(found) and values[1] or nil
         end
         local array=assert(member(root,'note'),'Ma Skin Bridge: original MC note array missing')
@@ -175,28 +205,6 @@ function UnityBridge.LegacySourceOrder(chart,notes,nativeMods)
                 recordRow(i,tonumber(column:ToString()),start,tail and beat(tail) or nil)
             end
             row=publicGetter(row,'get_Next')
-        end
-    else
-        local parsed=assert(parseMcJson(text),'Ma Skin Bridge: invalid MC JSON')
-        local array=assert(type(parsed)=='table' and type(parsed.note)=='table' and parsed.note,'Ma Skin Bridge: original MC note array missing')
-        local count=#array
-        assert(count<=100000,'Ma Skin Bridge: invalid MC source array size')
-        local function beat(tbl)
-            assert(type(tbl)=='table' and #tbl==3,'Ma Skin Bridge: invalid MC beat array')
-            local a=assert(tonumber(tbl[1]),'Ma Skin Bridge: nonnumeric MC beat')
-            local b=assert(tonumber(tbl[2]),'Ma Skin Bridge: nonnumeric MC beat')
-            local c=assert(tonumber(tbl[3]),'Ma Skin Bridge: nonnumeric MC beat')
-            return {a,b,c}
-        end
-        for i=1,count do
-            local row=assert(type(array[i])=='table' and array[i],'Ma Skin Bridge: incomplete MC source note array')
-            local isSample=row.type~=nil and assert(tonumber(row.type),'Ma Skin Bridge: nonnumeric MC note type')==1
-            if row.column~=nil and not isSample then
-                local col=assert(tonumber(row.column),'Ma Skin Bridge: nonnumeric MC column')
-                local start=beat(row.beat)
-                local finish=row.endbeat~=nil and beat(row.endbeat) or nil
-                recordRow(i-1,col,start,finish)
-            end
         end
     end
     assert(matched==#notes,'Ma Skin Bridge: MC source order did not cover native notes')

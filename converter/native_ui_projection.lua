@@ -39,12 +39,19 @@ function NativeUiProjection.ParentMap(b00,b01,b10,b11,sx,sy)
         (-b10*sx*b01+b00*sy*b11)/det
 end
 
+local cachedUiCameras,cachedUiCamerasFrame
 local function cameraFor(object)
-    local U=CS.UnityEngine;local cameras=U.Object.FindObjectsOfType(typeof(U.Camera),false)
+    local U=CS.UnityEngine
+    local frame=U.Time and U.Time.frameCount
+    local cameras=cachedUiCameras
+    if not cameras or frame==nil or cachedUiCamerasFrame~=frame then
+        cameras=U.Object.FindObjectsOfType(typeof(U.Camera),false)
+        cachedUiCameras=cameras;cachedUiCamerasFrame=frame
+    end
     local mask=1<<object.layer;local camera
     for i=0,cameras.Length-1 do
         local candidate=cameras[i]
-        if candidate.enabled and candidate.gameObject.activeInHierarchy and candidate.cullingMask&mask~=0 then
+        if candidate and (not candidate.Equals or not candidate:Equals(nil)) and candidate.enabled and candidate.gameObject.activeInHierarchy and candidate.cullingMask&mask~=0 then
             assert(not camera,'Ambiguous native UI camera');camera=candidate
         end
     end
@@ -208,7 +215,7 @@ local function update(item,frameCache)
 end
 
 function NativeUiProjection.Bind(module,projection,sourcePosition,anchor,options)
-    if #NativeUiProjection.items==0 then NativeUiProjection.caches={};NativeUiProjection._stable=0;NativeUiProjection._last_fc=nil end
+    if #NativeUiProjection.items==0 then NativeUiProjection.caches={};NativeUiProjection._stable=0;NativeUiProjection._last_fc=nil;NativeUiProjection._real_fc=nil end
     local U=CS.UnityEngine;local rect=module.transform;local parent=assert(rect.parent,'Native UI parent missing')
     -- Keep the original anchor/offset position as the new pivot point. The
     -- compound Draw applies the source anchor to both children afterwards.
@@ -245,6 +252,13 @@ function NativeUiProjection.Update()
     if #items==0 then return end
     local U=CS.UnityEngine
     local time=U.Time;local fc=time and time.frameCount
+    if fc~=nil and NativeUiProjection._last_fc~=nil then
+        if fc~=NativeUiProjection._last_fc then
+            NativeUiProjection._real_fc=true
+        elseif NativeUiProjection._real_fc and not NativeUiProjection._dirty then
+            return
+        end
+    end
     if fc~=nil and NativeUiProjection._last_fc~=nil and fc~=NativeUiProjection._last_fc
             and not NativeUiProjection._dirty
             and (NativeUiProjection._stable or 0)>10 and (fc%180)~=0 then

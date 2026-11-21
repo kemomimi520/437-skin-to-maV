@@ -174,10 +174,41 @@ local function findNativeModule(name)
     if tp and tp.FullName=='Malody.Scene.Play.Skin.Module.SkinRuntimeDummy' then return nil end
     return module
 end
+local function resolveChartKeys()
+    local keys=tonumber(Game:ChartInfo('Key'))
+    if keys and keys>0 and keys%1==0 then return keys end
+    -- Fallback for external chart formats (e.g. .sm) whose ChartRecord.column_
+    -- may be unset or zero before play: read processed Key count from ChartPlayer.
+    local ok,derived=pcall(function()
+        if xlua and xlua.load_assembly then
+            pcall(xlua.load_assembly,'Assembly-CSharp')
+            pcall(xlua.load_assembly,'UnityEngine.CoreModule')
+        end
+        local U=CS and CS.UnityEngine
+        local CP=CS and CS.Malody and CS.Malody.Play and CS.Malody.Play.ChartPlayer
+        if not (U and CP and typeof(CP)~=nil) then return nil end
+        local players=U.Object.FindObjectsOfType(typeof(CP),false)
+        if not (players and players.Length>0) then return nil end
+        local p=players[0]
+        local proc=p.Processor or (p.get_Processor and p:get_Processor())
+        if proc then
+            local okK,kc=pcall(function() return proc.KeyCount or (proc.get_KeyCount and proc:get_KeyCount()) end)
+            if okK and type(kc)=='number' and kc>0 and kc%1==0 then return kc end
+            local okC,ch=pcall(function() return proc.ChartToProcess or (proc.get_ChartToProcess and proc:get_ChartToProcess()) end)
+            if okC and ch then
+                local okCk,ck=pcall(function() return ch.ColumnCount or (ch.get_ColumnCount and ch:get_ColumnCount()) end)
+                if okCk and type(ck)=='number' and ck>0 and ck%1==0 then return ck end
+            end
+        end
+        return nil
+    end)
+    if ok and derived and derived>0 and derived%1==0 then return derived end
+    return keys
+end
 local function selectNativeBranch()
     if selected then return selected end
-    local keys=tonumber(Game:ChartInfo('Key'))
-    assert(keys and keys%1==0,'Native multi-Key requires original chart Key metadata')
+    local keys=resolveChartKeys()
+    assert(keys and keys>0 and keys%1==0,'Native multi-Key requires original chart Key metadata')
     for index,branch in ipairs(BRANCHES) do
         if branch.keys==keys and findNativeModule(branch.marker) then
             assert(not selected,'Ambiguous native multi-Key platform branch')
@@ -224,14 +255,90 @@ local function selectNativeVisuals(index)
         end
     end
     for name in pairs(wanted) do assert(found[name],'Selected native note module missing '..name) end
+    local inactiveMods={};local hasInactive=false
     for branchIndex,branch in ipairs(BRANCHES) do
         for _,name in ipairs(branch.handles) do
             local module=findNativeModule(name)
             if module then
                 if branchIndex==index then module.Alpha=branch.alpha[name]
-                else module.gameObject:SetActive(false) end
+                else
+                    module.gameObject:SetActive(false)
+                    inactiveMods[module]=true
+                    if module.GetInstanceID then
+                        local okId,mid=pcall(module.GetInstanceID,module)
+                        if okId and mid then inactiveMods[mid]=true end
+                    end
+                    hasInactive=true
+                end
             end
         end
+    end
+    if hasInactive and type(runtime)=='userdata' then
+        pcall(function()
+            local pFlags=CS.System.Enum.Parse(typeof(CS.System.Reflection.BindingFlags),'Instance, Public, NonPublic')
+            local rtType=runtime:GetType()
+            local typeFieldsCache={}
+            local function getTypeFields(tp)
+                local f=typeFieldsCache[tp]
+                if not f then f=tp:GetFields(pFlags);typeFieldsCache[tp]=f end
+                return f
+            end
+            local function isInactiveTarget(obj,depth)
+                if obj==nil or depth>3 then return false end
+                if inactiveMods[obj] then return true end
+                if type(obj)~='userdata' then return false end
+                local okId,oid=pcall(function() return obj:GetInstanceID() end)
+                if okId and oid and inactiveMods[oid] then return true end
+                local okTp,tp=pcall(obj.GetType,obj)
+                if not (okTp and tp) then return false end
+                local fn=tp.FullName or ''
+                if fn:find('^UnityEngine%.') or fn:find('^System%.') or fn=='Malody.Scene.Play.Skin.SkinRuntime' then
+                    return false
+                end
+                local fields=getTypeFields(tp)
+                for fi=0,fields.Length-1 do
+                    local fvOk,fv=pcall(fields[fi].GetValue,fields[fi],obj)
+                    if fvOk and fv~=nil and isInactiveTarget(fv,depth+1) then return true end
+                end
+                return false
+            end
+            local rtFields=rtType:GetFields(pFlags)
+            for ri=0,rtFields.Length-1 do
+                local rf=rtFields[ri]
+                local rft=rf.FieldType and rf.FieldType.FullName or ''
+                if rft:find('Dictionary`2',1,true) and rft:find('SkinModuleTrigger',1,true) then
+                    local dict=rf:GetValue(runtime)
+                    if dict and dict.Values then
+                        local e=dict.Values:GetEnumerator()
+                        while e:MoveNext() do
+                            local mjv=e.Current
+                            if mjv then
+                                local curTp=mjv:GetType()
+                                while curTp do
+                                    local mfs=getTypeFields(curTp)
+                                    for mi=0,mfs.Length-1 do
+                                        local mf=mfs[mi]
+                                        local mft=mf.FieldType and mf.FieldType.FullName or ''
+                                        if mft:find('List`1',1,true) and mft:find('System.Action`1',1,true) then
+                                            local lst=mf:GetValue(mjv)
+                                            if lst and lst.Count then
+                                                for li=lst.Count-1,0,-1 do
+                                                    local del=lst[li]
+                                                    if del and del.Target and isInactiveTarget(del.Target,1) then
+                                                        lst:RemoveAt(li)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                    curTp=curTp.BaseType
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
     end
 end
 function Init()
@@ -243,7 +350,7 @@ end
 '''
     if stable_factories:
         begin=dispatcher.index('    local wanted={};local found={}')
-        end=dispatcher.index('    for branchIndex,branch in ipairs(BRANCHES) do',begin)
+        end=dispatcher.index('    local inactiveMods={};local hasInactive=false',begin)
         dispatcher=dispatcher[:begin]+r'''
     local byName={}
     for i=0,modules.Count-1 do
@@ -341,7 +448,7 @@ def assemble_native_branches(compiled, package, *, input_name, input_sha256):
     Callers retain semantic acceptance checks. This function never changes
     an input report's warnings or claims native/online acceptance.
     """
-    from .msz import merge_native_resources, rewrite_message, rewrite_native_ui_resources
+    from .msz import merge_native_resources, rewrite_message, rewrite_native_ui_handles, rewrite_native_ui_resources
     package = Path(package);package.mkdir()
     combined = skin_class()();branches = [];reports = [];default_rows = []
     candidates={}
@@ -376,7 +483,8 @@ def assemble_native_branches(compiled, package, *, input_name, input_sha256):
         prefix = f'k{keys}_{platform}_{aspect_tag}_' if aspect_tag else f'k{keys}_{platform}_'
         handle_renames = {m.meta.desc:prefix+m.meta.desc for m in entry.modules}
         if len(handle_renames) != len(entry.modules):raise ValueError('Native branch contains duplicate handles')
-        rewrite_message(entry,handle_renames)
+        for module in entry.modules:
+            module.meta.desc = handle_renames[module.meta.desc]
         handles = [];notes = [];alpha = {}
         for module in entry.modules:
             module.scenes.add(source=6,flag=0,valint={'windows':1,'android':3}[platform])
@@ -401,7 +509,7 @@ def assemble_native_branches(compiled, package, *, input_name, input_sha256):
         runtime = {'entries':[],'configs':[]}
         if (folder/'native_ui.json').is_file():
             runtime = rewrite_native_ui_resources(json.loads((folder/'native_ui.json').read_text('utf-8')),renames)
-            runtime = rewrite_native_ui_resources(runtime,handle_renames)
+            runtime = rewrite_native_ui_handles(runtime,handle_renames)
         runtime.setdefault('configs',[]).append({'marker':marker.meta.desc,'scale':entry.meta.key.scale,
             'judge':entry.meta.key.judge_pos,'angle':entry.meta.key.angle})
         branch = {'keys':keys,'platform':platform,'marker':marker.meta.desc,'handles':handles,

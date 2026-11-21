@@ -10,15 +10,25 @@ local scale3HitCarrierField,scale3HitNoteGetter,scale3PendingHits
 local function scale3Invoke(method,target)
     return method:Invoke(target,scale3DefaultFlags,nil,scale3Empty,nil)
 end
+local scale3GetterCache={}
+local scale3PublicInstanceFlags
 local function scale3Getter(target,name)
-    local methods=target:GetType():GetMethods(CS.System.Enum.Parse(typeof(CS.System.Reflection.BindingFlags),'Instance, Public'))
-    local found
-    for i=0,methods.Length-1 do
-        if methods[i].Name==name and methods[i]:GetParameters().Length==0 then
-            assert(not found,'Ambiguous native Scale3 getter '..name);found=methods[i]
+    local kind=target:GetType()
+    local key=type(kind.FullName)=='string' and (kind.FullName..':'..name) or nil
+    local cached=key and scale3GetterCache[key] or nil
+    if cached==nil then
+        scale3PublicInstanceFlags=scale3PublicInstanceFlags or CS.System.Enum.Parse(typeof(CS.System.Reflection.BindingFlags),'Instance, Public')
+        local methods=kind:GetMethods(scale3PublicInstanceFlags)
+        local found
+        for i=0,methods.Length-1 do
+            if methods[i].Name==name and methods[i]:GetParameters().Length==0 then
+                assert(not found,'Ambiguous native Scale3 getter '..name);found=methods[i]
+            end
         end
+        cached=assert(found,'Missing native Scale3 getter '..name)
+        if key then scale3GetterCache[key]=cached end
     end
-    return scale3Invoke(assert(found,'Missing native Scale3 getter '..name),target)
+    return scale3Invoke(cached,target)
 end
 local function scale3NativeStyle(note)
     if not scale3Fields then

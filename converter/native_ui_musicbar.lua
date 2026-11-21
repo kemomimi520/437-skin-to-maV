@@ -127,10 +127,13 @@ function NativeUiMusicbar.Draw(item,time)
             cursor=f(f(f(f(layout.available-layout.cursor)*f(t-state.start))/f(state.finish-state.start))+layout.bodyX)
         end
         if item.drawn_cursor~=cursor then
-            local cr=item.cursor_rect
-            if not cr then cr=item.children[item.cursor_index].rectTransform;item.cursor_rect=cr end
-            cr.anchoredPosition=U.Vector2(cursor*factor,0)
-            item.drawn_cursor=cursor
+            local liveThrottle=U.Time~=nil and state~=nil and time>state.start and time<state.finish
+            if (not liveThrottle) or item.drawn_cursor==nil or math.abs(cursor-item.drawn_cursor)>=0.05 then
+                local cr=item.cursor_rect
+                if not cr then cr=item.children[item.cursor_index].rectTransform;item.cursor_rect=cr end
+                cr.anchoredPosition=U.Vector2(cursor*factor,0)
+                item.drawn_cursor=cursor
+            end
         end
         if not item._img_disabled then
             if item.image.enabled~=false then item.image.enabled=false end
@@ -189,6 +192,19 @@ function NativeUiMusicbar.Flag(grade)
     return ({2,4,8,1})[grade]
 end
 function NativeUiMusicbar.Resolve(pool,carrier,hitNote)
+    -- Fast O(1) lookup via pool.byCarrier when available, verified by Equals.
+    if pool.byCarrier then
+        local cid
+        local okId,val=pcall(function() return carrier:GetInstanceID() end)
+        cid=(okId and val~=nil) and val or tostring(carrier)
+        local fast=pool.byCarrier[cid] or pool.byCarrier[carrier]
+        if fast then
+            local cand=pool.input.carriers[fast.nid]
+            if cand and (cand==carrier or cand:Equals(carrier)) then
+                return fast
+            end
+        end
+    end
     -- ChartPlayer carrier wrappers need not inherit UnityEngine.Object.
     -- Compare the original managed carrier or its real NoteObject, never a
     -- class-name tostring fallback or native lane/time approximation.

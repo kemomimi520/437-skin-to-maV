@@ -25,7 +25,7 @@ function LegacyLifetime.New(scroll,distance,judgeAhead)
         return a.beat==b.beat and (a.source_order or a.nid)<(b.source_order or b.nid) or a.beat<b.beat
     end)
     return {scroll=scroll,notes=notes,distance=distance,judgeAhead=judgeAhead,
-        next=1,first=1,active={},pools={},slots={},serial=0,time=-math.huge,segment=1}
+        next=1,first=1,last=0,active={},pools={},slots={},serial=0,time=-math.huge,segment=1}
 end
 function LegacyLifetime.Visibility(state,module,visible)
     assert(type(visible)=='boolean','Ma Skin Bridge: invalid visual slot visibility')
@@ -35,23 +35,26 @@ function LegacyLifetime.Visibility(state,module,visible)
     return changed
 end
 function LegacyLifetime.NewBars(bars)
-    return {bars=bars,next=1,first=1,active={}}
+    return {bars=bars,next=1,first=1,last=0,active={}}
 end
 function LegacyLifetime.StepBars(state,time,y,distance)
     local changed=state.active_snapshot==nil
+    state.last=state.last or #state.active
     while state.next<=#state.bars and state.bars[state.next].displayY<=y+distance do
-        state.active[#state.active+1]=state.bars[state.next];state.next=state.next+1
+        state.last=state.last+1
+        state.active[state.last]=state.bars[state.next];state.next=state.next+1
         changed=true
     end
-    while state.first<=#state.active do
+    while state.first<=state.last do
         local bar=state.active[state.first]
         if time<=bar.offset or y-1000<=bar.displayY then break end
+        state.active[state.first]=nil
         state.first=state.first+1
         changed=true
     end
     if changed then
         local active={}
-        for i=state.first,#state.active do active[#active+1]=state.active[i] end
+        for i=state.first,state.last do active[#active+1]=state.active[i] end
         state.active_snapshot=active
     end
     return state.active_snapshot
@@ -87,14 +90,16 @@ function LegacyLifetime.Step(state,judgeTime,displayTime,frame)
         end
         slot.busy=true;slot.owner=n;slot.end_y=n.end_y;slot.cullHidden=false
         local row={note=n,module=slot.module,slot=slot}
-        state.active[#state.active+1]=row
+        state.last=(state.last or #state.active)+1
+        state.active[state.last]=row
         events[#events+1]={operation='admit',note=row.note,module=row.module}
         state.next=state.next+1
         changed=true
     end
     -- One FIFO across lanes and kinds. The time guard uses the HEAD offset,
     -- while the display guard uses the TAIL Y; reverse scroll exposes this.
-    while state.first<=#state.active do
+    local lastIdx=state.last or #state.active
+    while state.first<=lastIdx do
         local row=state.active[state.first];local n=row.note
         if judgeTime<=n.time or y-1000<=n.end_y then break end
         -- A carrier can outlive its visible sprite and refer to a reused
@@ -103,6 +108,7 @@ function LegacyLifetime.Step(state,judgeTime,displayTime,frame)
         local hide=math.abs(row.slot.end_y-n.end_y)<1.1920928955078125e-7
         if hide then row.slot.busy=false;row.slot.cullHidden=true end
         events[#events+1]={operation='retire',note=row.note,module=row.module,hide=hide}
+        state.active[state.first]=nil
         state.first=state.first+1
         changed=true
     end
@@ -113,7 +119,7 @@ function LegacyLifetime.Step(state,judgeTime,displayTime,frame)
         -- Visibility only changes busy: keep hidden current owners here so
         -- reverse scrolling can still update and reveal them.
         local active,drawables={},{}
-        for i=state.first,#state.active do
+        for i=state.first,lastIdx do
             local row=state.active[i];active[#active+1]=row
             if row.slot.owner==row.note and not row.slot.cullHidden then
                 drawables[#drawables+1]=row

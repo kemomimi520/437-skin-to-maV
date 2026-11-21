@@ -70,22 +70,43 @@ function NativeUiMeter.Bind(module,entry)
     image.enabled=false
     NativeUiMeter.items[#NativeUiMeter.items+1]=item
 end
-function NativeUiMeter.Draw(item)
+function NativeUiMeter.Draw(item,settling)
     local visible=item.config.visible~=false
     if item.drawn_current==item.current and item.drawn_visible==visible then return end
-    local U=CS.UnityEngine;local factor=item.config.units_per_pixel
-    local plan=NativeUiMeter.Plan(item.config,item.current)
+    local cfg=item.config
+    if cfg.kind~='line' then
+        local lit=math.max(0,math.floor(meterFloat(cfg.count*item.current)))
+        if item.drawn_lit==lit and item.drawn_visible==visible then
+            item.drawn_current=item.current
+            return
+        end
+        item.drawn_lit=lit
+    elseif settling then
+        local first=cfg.frames[1]
+        local crop=meterFloat(first.trim[3]*item.current)
+        if item.drawn_crop~=nil and item.drawn_visible==visible and math.abs(crop-item.drawn_crop)<0.05 then
+            return
+        end
+        item.drawn_crop=crop
+    else
+        local first=cfg.frames[1]
+        item.drawn_crop=meterFloat(first.trim[3]*item.current)
+    end
+    local U=CS.UnityEngine;local factor=cfg.units_per_pixel
+    local plan=NativeUiMeter.Plan(cfg,item.current)
     local metaCache=item.sprite_meta
     if not metaCache then metaCache={};item.sprite_meta=metaCache end
+    local texCache=item.last_tex
+    if not texCache then texCache={};item.last_tex=texCache end
     for i,row in ipairs(plan) do
-        local raw=item.children[i];local frame=item.config.frames[row.frame]
+        local raw=item.children[i];local frame=cfg.frames[row.frame]
         local meta=metaCache[frame.file]
         if not meta then
             local sprite=NativeUiSampling.Sprite(frame.file);local rect=sprite.rect;local texture=sprite.texture
             meta={texture=texture,rx=rect.x,ry=rect.y,rw=rect.width,rh=rect.height,tw=texture.width,th=texture.height}
             metaCache[frame.file]=meta
         end
-        raw.texture=meta.texture
+        if texCache[i]~=meta.texture then raw.texture=meta.texture;texCache[i]=meta.texture end
         raw.uvRect=U.Rect((meta.rx+meta.rw*row.uv[1])/meta.tw,
             (meta.ry+meta.rh*row.uv[2])/meta.th,
             meta.rw*row.uv[3]/meta.tw,meta.rh*row.uv[4]/meta.th)
@@ -93,7 +114,8 @@ function NativeUiMeter.Draw(item)
         -- 437 show=0 hides the whole Node, independently of opacity. These
         -- children deliberately ignore parent tint/alpha, so an alpha-zero
         -- native provider alone must not leave them visible.
-        raw.enabled=visible and row.width>0 and row.height>0
+        local wantEn=visible and row.width>0 and row.height>0
+        if raw.enabled~=wantEn then raw.enabled=wantEn end
         local rt=(item.rects and item.rects[i]) or raw.rectTransform
         rt.anchoredPosition=U.Vector2(row.left*factor,row.bottom*factor)
         rt.sizeDelta=U.Vector2(row.width*factor,row.height*factor)
@@ -103,21 +125,23 @@ function NativeUiMeter.Draw(item)
 end
 function NativeUiMeter.Reset()
     for _,item in ipairs(NativeUiMeter.items) do
-        item.current=0;item.last_frame=nil;item.drawn_current=nil;NativeUiMeter.Draw(item)
+        item.current=0;item.last_frame=nil;item.drawn_current=nil;item.drawn_lit=nil;item.drawn_crop=nil;NativeUiMeter.Draw(item)
     end
 end
 function NativeUiMeter.Update()
     local time=CS.UnityEngine.Time
     for _,item in ipairs(NativeUiMeter.items) do
         local image=item.image
+        local settling=false
         if item.last_frame~=time.frameCount then
             local target=image.fillAmount
             if target~=item.current then
                 item.current=NativeUiMeter.Step(item.current,target,time.deltaTime)
+                settling=item.current~=target
             end
             item.last_frame=time.frameCount
         end
         if image.enabled~=false then image.enabled=false end
-        NativeUiMeter.Draw(item)
+        NativeUiMeter.Draw(item,settling)
     end
 end

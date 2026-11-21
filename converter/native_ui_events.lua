@@ -1,6 +1,6 @@
 -- One original Sprite/StateAnimator == one ordinary native Image, with
 -- exclusive frames. Original Key supplies input, carriers and judgement.
-local NativeUiEvents={items={},pressed={}}
+local NativeUiEvents={items={},by_lane={},pressed={}}
 local function eventFloat(value)return string.unpack('f',string.pack('f',value))end
 function NativeUiEvents.SystemTime()return CS.UnityEngine.Time.time*1000 end
 function NativeUiEvents.StaticPlan(start,time)
@@ -18,17 +18,24 @@ end
 function NativeUiEvents.DrawStatic(item,time)
     local scale,alpha,elapsed=NativeUiEvents.StaticPlan(item.static_start,time)
     local frame=item.config.banks[item.bank+1].frames[1]
-    item.module.Width=item.width*frame.width/item.reference.width*scale
-    item.module.Height=item.height*frame.height/item.reference.height*scale
-    local color=item.image.color;color.a=alpha/255;item.image.color=color
+    local w=item.width*frame.width/item.reference.width*scale
+    local h=item.height*frame.height/item.reference.height*scale
+    if item._sw~=w then item.module.Width=w;item._sw=w;item.size_ver=(item.size_ver or 0)+1 end
+    if item._sh~=h then item.module.Height=h;item._sh=h;item.size_ver=(item.size_ver or 0)+1 end
+    if item._sa~=alpha then
+        local color=item.image.color;color.a=alpha/255;item.image.color=color
+        item._sa=alpha
+    end
     item.elapsed=elapsed;item.active=elapsed<320
 end
 local function drawEvent(item,frame)
     local before=item.drawn
-    item.module.Width=item.module.Width*frame.width/before.width
-    item.module.Height=item.module.Height*frame.height/before.height
-    item.image.sprite=NativeUiSampling.Sprite(frame.file)
-    item.drawn=frame
+    if frame.width~=before.width then item.module.Width=item.module.Width*frame.width/before.width;item.size_ver=(item.size_ver or 0)+1 end
+    if frame.height~=before.height then item.module.Height=item.module.Height*frame.height/before.height;item.size_ver=(item.size_ver or 0)+1 end
+    if item.drawn~=frame then
+        item.image.sprite=NativeUiSampling.Sprite(frame.file)
+        item.drawn=frame
+    end
 end
 local function selectEvent(item)
     if not item.active then return end
@@ -66,18 +73,28 @@ function NativeUiEvents.Bind(module,entry)
     if config.static_effect then item.initial_alpha=item.image.color.a end
     item.image.sprite=NativeUiSampling.Sprite(reference.file);item.image.enabled=false
     entry.frame_state=item;NativeUiEvents.items[#NativeUiEvents.items+1]=item
+    if config.lane then
+        local byLane=NativeUiEvents.by_lane
+        if not byLane then byLane={};NativeUiEvents.by_lane=byLane end
+        local bucket=byLane[config.lane]
+        if not bucket then bucket={};byLane[config.lane]=bucket end
+        bucket[#bucket+1]=item
+    end
     if config.kind=='press' and #config.banks>1 then NativeUiEvents.Start(item,1) end
     if config.kind=='key' then NativeUiEvents.Start(item,0) end
 end
+local EVENT_ORDER={'key','press','hit'}
 function NativeUiEvents.Input(lane,kind,clock)
     if kind~=1 and kind~=3 then return end
     local pressed=kind==1
     if pressed==(NativeUiEvents.pressed[lane]==true) then return end
     NativeUiEvents.pressed[lane]=pressed
+    local byLane=NativeUiEvents.by_lane
+    local list=(byLane and byLane[lane]) or NativeUiEvents.items
     -- KeyUIS always switches its press vector before its hit vector,
     -- independently of the MUI definition / native module creation order.
-    for _,eventKind in ipairs({'key','press','hit'}) do
-    for _,item in ipairs(NativeUiEvents.items) do
+    for _,eventKind in ipairs(EVENT_ORDER) do
+    for _,item in ipairs(list) do
         if item.config.lane==lane and item.config.kind==eventKind then
             if item.config.kind=='key' then NativeUiEvents.Start(item,pressed and 1 or 0)
             elseif item.config.kind=='press' then
@@ -158,6 +175,8 @@ function NativeUiEvents.Reset()
     NativeUiEvents.last_frame=nil;NativeUiEvents.pressed={}
     for _,item in ipairs(NativeUiEvents.items) do
         item.module.Width=item.width;item.module.Height=item.height
+        item.size_ver=(item.size_ver or 0)+1
+        item._sw=nil;item._sh=nil;item._sa=nil
         item.drawn=item.reference;item.image.sprite=NativeUiSampling.Sprite(item.reference.file)
         item.bank=0;item.elapsed=0;item.absolute=0;item.active=false;item.visible=false;item.hold_end=nil
         item.image.enabled=false

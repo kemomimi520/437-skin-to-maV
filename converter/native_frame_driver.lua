@@ -8,6 +8,9 @@ local function initNativeFrameDriver(data)
     if nativeFrameDriver then
         local old=nativeFrameDriver
         if U.Object.op_Implicit(old.layer) then old.layer.onAfterUpdate:RemoveListener(old.callback) end
+        if old.player and U.Object.op_Implicit(old.player) and old.player.onChartLoaded then
+            pcall(function() old.player.onChartLoaded:RemoveListener(old.callback) end)
+        end
         nativeFrameDriver=nil
     end
     NATIVE_FRAME_DRIVER=nil
@@ -38,7 +41,18 @@ local function initNativeFrameDriver(data)
     assert(callback and callback.Target:Equals(runtime) and callback.Method.Name=='NotifyVarChanged' and
         callback.Method.DeclaringType.FullName=='Malody.Scene.Play.Skin.SkinScriptRuntime',
         'Frame callback must target original C# runtime, never a Lua delegate bridge')
-    nativeFrameDriver={runtime=runtime,layer=layer,callback=callback}
+    local player
+    pcall(function()
+        local CP=CS.Malody and CS.Malody.Play and CS.Malody.Play.ChartPlayer
+        if CP and typeof(CP)~=nil then
+            local players=U.Object.FindObjectsOfType(typeof(CP),false)
+            if players and players.Length==1 and players[0].onChartLoaded then
+                player=players[0]
+                player.onChartLoaded:AddListener(callback)
+            end
+        end
+    end)
+    nativeFrameDriver={runtime=runtime,layer=layer,player=player,callback=callback}
     layer.onAfterUpdate:AddListener(callback)
     -- Keep the runtime enabled and leave its scheduler intact. The original
     -- notification invokes its OWN OnVarChange action (+78 in this build),

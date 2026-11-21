@@ -42,6 +42,15 @@ local function liveChartPlaying()
             for i=0,props.Length-1 do
                 local m=props[i]:GetGetMethod()
                 if m and m.Name=='get_IsPlaying' then
+                    local okDel,del=pcall(function()
+                        local open=CS.System.Type.GetType('System.Func`1')
+                        local closed=open and open:MakeGenericType(typeof(CS.System.Boolean))
+                        return closed and CS.System.Delegate.CreateDelegate(closed,nativeChartPlayer,m)
+                    end)
+                    if okDel and del then
+                        nativeIsPlayingGetter=function() return del() end
+                        return del()
+                    end
                     local prop=props[i]
                     nativeIsPlayingGetter=function(p) return prop:GetValue(p,nil) end
                     return prop:GetValue(nativeChartPlayer,nil)
@@ -62,7 +71,9 @@ local function liveChartPlaying()
 end
 local nativeScriptRuntime
 local nativePhaseGetter
+local nativeSceneLoadedOnce=false
 local function liveSceneLoaded()
+    if nativeSceneLoadedOnce then return true end
     if not nativeScriptRuntime then
         nativePhaseGetter=nil
         local ok,inst=pcall(function()
@@ -118,7 +129,10 @@ local function liveSceneLoaded()
         return nil
     end
     local ok,loaded=pcall(nativePhaseGetter,nativeScriptRuntime)
-    if ok and type(loaded)=='boolean' then return loaded end
+    if ok and type(loaded)=='boolean' then
+        if loaded then nativeSceneLoadedOnce=true end
+        return loaded
+    end
     nativeScriptRuntime=nil
     nativePhaseGetter=nil
     return nil
@@ -148,6 +162,7 @@ local function findNativeModule(name)
     return module
 end
 local function nativePrepareRuntimeData(data)
+    if data._skip_next_prepare then data._skip_next_prepare=nil;return end
     for _,config in ipairs(data.configs or {}) do
         if config.branch_config and findNativeModule(config.marker) then
             for k,v in pairs(config.branch_config) do data[k]=v end
@@ -256,14 +271,20 @@ if DATA.scale3_recipes or DATA.hold_policy or DATA.hold_policies or NativeUiEven
 end
 local syncIdleDefaultCover,resetIdleCoverState
 do
-local idleCoverState={checked=false,targets=nil,track=nil,lastActive=nil}
+local idleCoverState={checked=false,targets=nil,track=nil,lastActive=nil,getHas=nil,getRatio=nil}
 function resetIdleCoverState()
-    idleCoverState={checked=false,hidden=false,targets=nil,track=nil,lastActive=nil}
+    idleCoverState={checked=false,hidden=false,targets=nil,track=nil,lastActive=nil,getHas=nil,getRatio=nil}
 end
-local function readTrackProp(track,prop,getter)
-    local ok,val=pcall(function() return track[prop] end)
-    if ok and val~=nil then return true,val end
-    return pcall(function() return track[getter](track) end)
+local function buildTrackPropGetter(track,prop,getter)
+    local ok1,val1=pcall(function() return track[prop] end)
+    if ok1 and val1~=nil then
+        return function(t) return t[prop] end,true,val1
+    end
+    local ok2,val2=pcall(function() return track[getter](track) end)
+    if ok2 and val2~=nil then
+        return function(t) return t[getter](t) end,true,val2
+    end
+    return nil,false,nil
 end
 local function collectRenderComps(go,kinds,out)
     local seen={}
@@ -272,7 +293,7 @@ local function collectRenderComps(go,kinds,out)
         local g=tr.gameObject
         if g then
             for _,k in ipairs(kinds) do
-                local ok,comp=pcall(function() return g:GetComponent(typeof(k)) end)
+                local ok,comp=pcall(g.GetComponent,g,typeof(k))
                 if ok and comp and not (comp.Equals and comp:Equals(nil)) and not seen[comp] then
                     seen[comp]=true
                     out[#out+1]={comp=comp,enabled=comp.enabled}
@@ -283,19 +304,34 @@ local function collectRenderComps(go,kinds,out)
     end
     visit(go.transform)
 end
-function syncIdleDefaultCover()
+function syncIdleDefaultCover(force)
     if not (CS and CS.UnityEngine and CS.UnityEngine.Object and CS.Malody and CS.Malody.Scene and CS.Malody.Scene.Play) then return end
     local U=CS.UnityEngine
+    if not force and idleCoverState.checked then
+        local fc=U.Time and U.Time.frameCount
+        if fc~=nil and (fc%60)~=0 then return end
+    end
     local W=CS.Malody.Scene.Play.Widget and CS.Malody.Scene.Play.Widget.WidgetKeyTrack3D
     if not (W and typeof(W)~=nil) then return end
     local track=idleCoverState.track
     if not track or (track.Equals and track:Equals(nil)) then
-        local ok,found=pcall(function() return U.Object.FindObjectOfType(typeof(W)) end)
+        local ok,found=pcall(U.Object.FindObjectOfType,typeof(W))
         if not ok or not found then return end
         track=found;idleCoverState.track=track
+        idleCoverState.getHas=nil;idleCoverState.getRatio=nil
     end
-    local okHas,hasCover=readTrackProp(track,'HasCover','get_HasCover')
-    local okRatio,ratio=readTrackProp(track,'CoverRatio','get_CoverRatio')
+    local okHas,hasCover
+    if idleCoverState.getHas then
+        okHas,hasCover=pcall(idleCoverState.getHas,track)
+    else
+        idleCoverState.getHas,okHas,hasCover=buildTrackPropGetter(track,'HasCover','get_HasCover')
+    end
+    local okRatio,ratio
+    if idleCoverState.getRatio then
+        okRatio,ratio=pcall(idleCoverState.getRatio,track)
+    else
+        idleCoverState.getRatio,okRatio,ratio=buildTrackPropGetter(track,'CoverRatio','get_CoverRatio')
+    end
     if not okHas or not okRatio then return end
     local coverActive=hasCover and ratio<0.999
     if idleCoverState.checked and idleCoverState.lastActive==coverActive then return end
@@ -365,6 +401,20 @@ end
 local function isAliveUnityObj(obj)
     return obj~=nil and not (obj.Equals and obj:Equals(nil))
 end
+local function findFieldByPredicate(tp,flags,pred)
+    if not (tp and tp.GetFields) then return nil end
+    local ok,fields=pcall(tp.GetFields,tp,flags)
+    if not (ok and fields and fields.Length) then return nil end
+    local found
+    for i=0,fields.Length-1 do
+        local f=fields[i]
+        if f and pred(f) then
+            if found then return nil end
+            found=f
+        end
+    end
+    return found
+end
 local function ensureHitsoundReflection()
     if hitsoundState.reflReady then return true end
     if hitsoundState.reflFailed then return false end
@@ -378,22 +428,65 @@ local function ensureHitsoundReflection()
         local SRM=CS.Malody.Scene.Play.Skin.Module.SkinRuntimeModule
         assert(SRS and typeof(SRS)~=nil and SRM and typeof(SRM)~=nil)
         hitsoundState.srsType=SRS
-        hitsoundState.srsYvm=typeof(SRS):GetField('yvm',flags)
-        hitsoundState.srmEhr=typeof(SRM):GetField('ehr',flags)
+        local srsTp=typeof(SRS)
+        local srmTp=typeof(SRM)
+        local yvmField=srsTp:GetField('yvm',flags)
+        if not yvmField then
+            yvmField=findFieldByPredicate(srsTp,flags,function(f)
+                local ft=f.FieldType
+                return ft and ft.GetMethod and ft:GetMethod('set_Volume')~=nil
+            end)
+        end
+        hitsoundState.srsYvm=yvmField
+        local ehrField=srmTp:GetField('ehr',flags)
+        if not ehrField then
+            ehrField=findFieldByPredicate(srmTp,flags,function(f)
+                local fn=f.FieldType and f.FieldType.FullName or ''
+                return fn:find('List`1',1,true)~=nil and fn:find('SkinRuntimeModule',1,true)~=nil
+            end)
+        end
+        hitsoundState.srmEhr=ehrField
         local CDM=(hitsoundState.srsYvm and hitsoundState.srsYvm.FieldType) or (CS.Malody.Audio and typeof(CS.Malody.Audio.cdm))
         if CDM then
+            hitsoundState.cdmType=CDM
             hitsoundState.cdmSetVol=CDM:GetMethod('set_Volume')
-            hitsoundState.cdmVsk=CDM:GetField('vsk',flags)
+            local vskField=CDM:GetField('vsk',flags)
+            if not vskField then
+                vskField=findFieldByPredicate(CDM,flags,function(f)
+                    return f.FieldType and f.FieldType.FullName=='System.Single'
+                end)
+            end
+            hitsoundState.cdmVsk=vskField
         end
         local KS=CS.Malody.Play and CS.Malody.Play.Sound and CS.Malody.Play.Sound.KeySoundBase
         if KS and typeof(KS)~=nil then
             hitsoundState.ksType=KS
-            hitsoundState.ksZjt=typeof(KS):GetField('zjt',flags)
-            hitsoundState.ksZea=typeof(KS):GetField('zea',flags)
+            local ksTp=typeof(KS)
+            local zjtField=ksTp:GetField('zjt',flags)
+            if not zjtField then
+                zjtField=findFieldByPredicate(ksTp,flags,function(f)
+                    return f.FieldType and f.FieldType.FullName=='System.Boolean'
+                end)
+            end
+            hitsoundState.ksZjt=zjtField
+            local zeaField=ksTp:GetField('zea',flags)
+            if not zeaField and CDM then
+                zeaField=findFieldByPredicate(ksTp,flags,function(f)
+                    return f.FieldType and (f.FieldType==CDM or (f.FieldType.FullName and f.FieldType.FullName==CDM.FullName))
+                end)
+            end
+            hitsoundState.ksZea=zeaField
         end
         local KSP=CS.Malody.Play and CS.Malody.Play.Sound and CS.Malody.Play.Sound.KeySoundPlayer
         if KSP and typeof(KSP)~=nil then
-            hitsoundState.kspZvs=typeof(KSP):GetField('zvs',flags)
+            local kspTp=typeof(KSP)
+            local zvsField=kspTp:GetField('zvs',flags)
+            if not zvsField then
+                zvsField=findFieldByPredicate(kspTp,flags,function(f)
+                    return f.FieldType and f.FieldType.FullName=='System.Single'
+                end)
+            end
+            hitsoundState.kspZvs=zvsField
         end
     end)
     if ok and hitsoundState.srsYvm and (hitsoundState.cdmSetVol or hitsoundState.cdmVsk) then
@@ -457,9 +550,9 @@ local function readHitsoundScale()
             p.configKey='key_sound'
             local enabled=unboxBool(hitsoundState.cfgBool:Invoke(p,nil))
             if enabled==false then return 0 end
-            p.configKey='skip_keysound'
-            local skip=unboxBool(hitsoundState.cfgBool:Invoke(p,nil))
-            if skip==true then return 0 end
+            p.configKey='auto_key'
+            local autoKey=unboxBool(hitsoundState.cfgBool:Invoke(p,nil))
+            if autoKey==true then return 0 end
             p.configKey='hit_volume'
             local hv=unboxNum(hitsoundState.cfgInt:Invoke(p,nil))
             if enabled==true and type(hv)=='number' then return math.max(0,math.min(1,hv/100)) end
@@ -527,31 +620,68 @@ local function applyCdmVolume(inst,vol)
         end
     end)
 end
+local function muteInactiveSoundModules(activeSet)
+    local SRS=hitsoundState.srsType
+    if not (SRS and CS and CS.UnityEngine and CS.UnityEngine.Object and CS.UnityEngine.Object.FindObjectsOfType) then return end
+    local okAll,all=pcall(function() return CS.UnityEngine.Object.FindObjectsOfType(typeof(SRS),true) end)
+    if not (okAll and all and all.Length) then return end
+    local srmEhr=hitsoundState.srmEhr
+    for i=0,all.Length-1 do
+        local inst=all[i]
+        if isAliveUnityObj(inst) then
+            local isActive=activeSet[inst]==true
+            if not isActive and inst.GetInstanceID then
+                local okId,iid=pcall(inst.GetInstanceID,inst)
+                if okId and iid and activeSet[iid] then isActive=true end
+            end
+            if not isActive then
+                applyCdmVolume(inst,0)
+                if srmEhr then
+                    local okPool,p=pcall(srmEhr.GetValue,srmEhr,inst)
+                    if okPool and p and p.Count then
+                        for ci=0,p.Count-1 do applyCdmVolume(p[ci],0) end
+                    end
+                end
+            end
+        end
+    end
+end
 function syncHitsoundVolume(force)
     local rows=DATA.hitsounds
     if not (rows and #rows>0) then return end
     if not (CS and CS.UnityEngine and CS.UnityEngine.Object and CS.Malody) then return end
     if not ensureHitsoundReflection() then return end
     if not hitsoundState.targets then
-        local list={}
+        local list={};local activeSet={}
         for _,row in ipairs(rows) do
             local mod=findNativeModule(row.handle)
             if mod then
                 list[#list+1]={mod=mod,base=(row.volume or 100)/100,cloneCount=-1}
+                activeSet[mod]=true
+                if mod.GetInstanceID then
+                    local okId,mid=pcall(mod.GetInstanceID,mod)
+                    if okId and mid then activeSet[mid]=true end
+                end
             end
         end
         hitsoundState.targets=list
+        hitsoundState.activeSet=activeSet
         if #list>0 and not hitsoundState.cfgTried then
             setupHitsoundConfigReader(list[1].mod.transform)
         end
+        muteInactiveSoundModules(activeSet)
+    elseif force and hitsoundState.activeSet then
+        muteInactiveSoundModules(hitsoundState.activeSet)
     end
     if not hitsoundState.targets or #hitsoundState.targets==0 then return end
     if not force and hitsoundState.lastScale~=nil then
         hitsoundState.checkTick=(hitsoundState.checkTick or 0)-1
         if hitsoundState.checkTick>0 then
-            if hitsoundState.srmEhr then
+            local srmEhr=hitsoundState.srmEhr
+            if srmEhr then
+                local getVal=srmEhr.GetValue
                 for _,target in ipairs(hitsoundState.targets) do
-                    local okPool,pool=pcall(function() return hitsoundState.srmEhr:GetValue(target.mod) end)
+                    local okPool,pool=pcall(getVal,srmEhr,target.mod)
                     if okPool and pool and pool.Count and pool.Count~=target.cloneCount then
                         local vol=hitsoundState.lastScale*target.base
                         applyCdmVolume(target.mod,vol)
@@ -567,11 +697,12 @@ function syncHitsoundVolume(force)
     local scale=readHitsoundScale()
     if type(scale)~='number' then return end
     local scaleChanged=hitsoundState.lastScale==nil or math.abs(scale-hitsoundState.lastScale)>1e-4
+    local srmEhr=hitsoundState.srmEhr
     for _,target in ipairs(hitsoundState.targets) do
         local vol=scale*target.base
         local pool,count=nil,0
-        if hitsoundState.srmEhr then
-            local okPool,p=pcall(function() return hitsoundState.srmEhr:GetValue(target.mod) end)
+        if srmEhr then
+            local okPool,p=pcall(srmEhr.GetValue,srmEhr,target.mod)
             if okPool and p and p.Count then pool=p;count=p.Count end
         end
         if scaleChanged or count~=target.cloneCount then
@@ -585,9 +716,19 @@ function syncHitsoundVolume(force)
     hitsoundState.lastScale=scale
 end
 end
+local hitsoundWasPlaying
 local function updateAppearance()
-    syncIdleDefaultCover()
-    syncHitsoundVolume(false)
+    syncIdleDefaultCover(false)
+    if #(DATA.hitsounds or {})>0 then
+        local playingNow=liveChartPlaying()
+        local resumed=(playingNow==true and hitsoundWasPlaying==false)
+        if playingNow~=nil then hitsoundWasPlaying=playingNow end
+        local U=CS and CS.UnityEngine
+        local fc=U and U.Time and U.Time.frameCount
+        if resumed then syncHitsoundVolume(true)
+        elseif fc==nil then syncHitsoundVolume(false)
+        elseif (fc%15)==0 then syncHitsoundVolume(true) end
+    end
     if DATA.admission_policy then
         if beginNativeFrame then beginNativeFrame() end
         if updateNativeSourcePool then updateNativeSourcePool() end
@@ -601,7 +742,11 @@ local function updateAppearance()
         if NativeUiMotion._actions_done then
             if NativeUiMotion.SyncSkews then NativeUiMotion.SyncSkews() end
         else
-            NativeUiMotion.Update(Game:Time(),Game.SystemTime and Game:SystemTime() or nil,liveChartPlaying(),liveSceneLoaded())
+            local pStarted=NativeUiMotion._prelude and NativeUiMotion._prelude.started==true
+            local needSys=(not pStarted) or NativeUiMotion._has_any_sys==true
+            local sysTime=needSys and Game.SystemTime and Game:SystemTime() or nil
+            local loaded=pStarted and true or liveSceneLoaded()
+            NativeUiMotion.Update(Game:Time(),sysTime,liveChartPlaying(),loaded)
         end
     end
     if NativeUiFrames then NativeUiFrames.Update() end
@@ -626,13 +771,14 @@ function Init()
     active={}
     resetIdleCoverState()
     resetHitsoundState()
+    hitsoundWasPlaying=nil
     nativeChartPlayer=nil;nativeIsPlayingGetter=nil
-    nativeScriptRuntime=nil;nativePhaseGetter=nil
+    nativeScriptRuntime=nil;nativePhaseGetter=nil;nativeSceneLoadedOnce=false
     nativePrepareRuntimeData(DATA)
     if NativeSourceBars then NativeSourceBars.Reset() end
     if NativeUiMotion then if NativeUiMotion.Clear then NativeUiMotion.Clear() else NativeUiMotion.items={};NativeUiMotion._all_done=false end end
     if NativeUiFrames then NativeUiFrames.items={};NativeUiFrames.last_frame=nil end
-    if NativeUiEvents then NativeUiEvents.items={};NativeUiEvents.pressed={};NativeUiEvents.last_frame=nil end
+    if NativeUiEvents then NativeUiEvents.items={};NativeUiEvents.by_lane={};NativeUiEvents.pressed={};NativeUiEvents.last_frame=nil end
     if NativeUiNumber then NativeUiNumber.items={};NativeUiNumber.by_handle={};NativeUiNumber._dirty=10 end
     if NativeUiJudge then NativeUiJudge.items={} end
     if NativeUiText then NativeUiText.items={} end
@@ -640,16 +786,18 @@ function Init()
     if NativeUiStrip then NativeUiStrip.items={} end
     if NativeUiProjection then NativeUiProjection.items={} end
     if NativeSourcePlaneUI then NativeSourcePlaneUI.Clear() end
-    syncIdleDefaultCover()
+    syncIdleDefaultCover(true)
     syncHitsoundVolume(true)
     if initHoldVisual then initHoldVisual(DATA) end
     if initNoteAdmission then initNoteAdmission(DATA) end
     if initNativeSourcePool then initNativeSourcePool(DATA) end
     if initNativeFrameDriver then initNativeFrameDriver(DATA) end
+    if preloadNativeSourcePool then pcall(preloadNativeSourcePool) end
+    local liveXa=DATA.source_visual_pool and DATA.source_visual_pool.x_affine
     for _,config in ipairs(DATA.configs or {}) do
         if findNativeModule(config.marker) then
-            Game:SetFieldMeta('Scale',config.scale)
-            Game:SetFieldMeta('Judge',config.judge)
+            Game:SetFieldMeta('Scale',(liveXa and liveXa.live_scale) or config.scale)
+            Game:SetFieldMeta('Judge',(liveXa and liveXa.live_judge) or config.judge)
             Game:SetFieldMeta('Angle',config.angle)
         end
     end

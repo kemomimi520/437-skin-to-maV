@@ -124,7 +124,7 @@ def basic_script(data):
     if data.get('touches'):
         script+='\nlocal nativeTouchOriginalInit=Init;local nativeTouchOriginalUpdate=Update\nfunction Init() nativeTouchOriginalInit();NativeUiTouch.Bind(DATA) end\nfunction Update() if nativeTouchOriginalUpdate then nativeTouchOriginalUpdate() end;NativeUiTouch.Update() end\n'
     if data.get('scale3_recipes'):
-        script+='\nlocal scale3OriginalInit=Init\nfunction Init() if nativePrepareRuntimeData then nativePrepareRuntimeData(DATA) end;initScale3Admission(DATA);scale3OriginalInit() end\n'
+        script+='\nlocal scale3OriginalInit=Init\nfunction Init() if nativePrepareRuntimeData then nativePrepareRuntimeData(DATA);DATA._skip_next_prepare=true end;initScale3Admission(DATA);scale3OriginalInit() end\n'
     return script.encode('utf-8')
 
 
@@ -1497,7 +1497,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         disabled.add(1)
         resolved['pause']='native_source_pause_fallback'
     hitsounds=[]
-    for grade,trigger in (('best',11),('cool',12),('good',13)):
+    for grade,trigger in (('best',11),('cool',12),('good',13),('miss',14)):
         sound=doc.directives.get(grade)
         if not sound:continue
         target=assets.direct.get(sound.replace('\\','/').casefold())

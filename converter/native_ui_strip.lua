@@ -32,19 +32,27 @@ function NativeUiStrip.Bind(module,entry)
     local surface={graphics={Length=1,[0]=original}}
     LegacyStrip.Prepare(module,config,{width=config.width,height=config.height},
         config.size[1],config.size[2],config.secondary,surface)
-    NativeUiStrip.items[#NativeUiStrip.items+1]={original=original,graphics=surface.graphics}
+    local hasInline=(not entry.source_motion) and entry.motions~=nil and #entry.motions>0
+    local item={original=original,graphics=surface.graphics,has_inline_motion=hasInline}
+    entry.strip_state=item
+    NativeUiStrip.items[#NativeUiStrip.items+1]=item
 end
 function NativeUiStrip.Update()
+    local U=CS and CS.UnityEngine
+    local fc=U and U.Time and U.Time.frameCount
     for _,item in ipairs(NativeUiStrip.items) do
-        if item.original.enabled~=false then item.original.enabled=false end
-        local c=item.original.color
-        if (not item.has_color) or item.cr~=c.r or item.cg~=c.g or item.cb~=c.b or item.ca~=c.a then
-            for i=0,item.graphics.Length-1 do
-                -- Native public Alpha/SetColor setters address the provider.
-                -- Scale3Sprite's overrides explicitly copy both to its children.
-                item.graphics[i].color=c
+        local ms=item.motion_state
+        if not (fc~=nil and item.has_color and (not ms or ms.all_done) and not item.has_inline_motion and (fc%30)~=0) then
+            if item.original.enabled~=false then item.original.enabled=false end
+            local c=item.original.color
+            if (not item.has_color) or item.cr~=c.r or item.cg~=c.g or item.cb~=c.b or item.ca~=c.a then
+                for i=0,item.graphics.Length-1 do
+                    -- Native public Alpha/SetColor setters address the provider.
+                    -- Scale3Sprite's overrides explicitly copy both to its children.
+                    item.graphics[i].color=c
+                end
+                item.cr=c.r;item.cg=c.g;item.cb=c.b;item.ca=c.a;item.has_color=true
             end
-            item.cr=c.r;item.cg=c.g;item.cb=c.b;item.ca=c.a;item.has_color=true
         end
     end
 end

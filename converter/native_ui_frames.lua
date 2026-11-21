@@ -7,8 +7,8 @@ local function frameFloat(value) return string.unpack('f',string.pack('f',value)
 local function selectFrame(item,index)
     local before=item.config.frames[item.index]
     local after=item.config.frames[index]
-    item.module.Width=item.module.Width*after.width/before.width
-    item.module.Height=item.module.Height*after.height/before.height
+    if after.width~=before.width then item.module.Width=item.module.Width*after.width/before.width;item.size_ver=(item.size_ver or 0)+1 end
+    if after.height~=before.height then item.module.Height=item.module.Height*after.height/before.height;item.size_ver=(item.size_ver or 0)+1 end
     item.image.sprite=NativeUiSampling.Sprite(after.file)
     item.index=index
 end
@@ -16,7 +16,7 @@ function NativeUiFrames.Bind(module,entry)
     local config=entry.source_frames
     assert(config.interval>0 and #config.frames>0,'Invalid original StateAnimator bank')
     local item={module=module,config=config,image=NativeUiSampling.Image(module),
-        elapsed=0,index=1,width=module.Width,height=module.Height}
+        elapsed=0,index=1,width=module.Width,height=module.Height,size_ver=0}
     item.image.sprite=NativeUiSampling.Sprite(config.frames[1].file)
     entry.frame_state=item
     NativeUiFrames.items[#NativeUiFrames.items+1]=item
@@ -31,6 +31,7 @@ function NativeUiFrames.Reset()
     for _,item in ipairs(NativeUiFrames.items) do
         item.elapsed=0;item.index=1
         item.module.Width=item.width;item.module.Height=item.height
+        item.size_ver=(item.size_ver or 0)+1
         item.image.sprite=NativeUiSampling.Sprite(item.config.frames[1].file)
     end
 end

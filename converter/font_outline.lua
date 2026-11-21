@@ -82,8 +82,11 @@ function UnityBridge.PrepareHybridCoverage(font,codes)
         end
     end
     if #needed==0 then return end
-    if not font._hybridCandidates then
+    if not UnityBridge._hybridCandidates then
         local dirs,seenDirs={},{}
+        local isWin=false
+        local okSep,sep=pcall(function() return CS.System.IO.Path.DirectorySeparatorChar end)
+        if okSep and (sep=='\\' or sep==92) then isWin=true end
         local function addDir(d)
             if type(d)=='string' and d~='' then
                 local norm=d:gsub('[/\\]+$','')
@@ -94,28 +97,50 @@ function UnityBridge.PrepareHybridCoverage(font,codes)
         end
         pcall(function() addDir(CS.System.Environment.GetFolderPath(CS.System.Environment.SpecialFolder.Fonts)) end)
         local winRoot=CS.System.Environment.GetEnvironmentVariable('SystemRoot') or CS.System.Environment.GetEnvironmentVariable('WINDIR')
-        if type(winRoot)=='string' and winRoot~='' then addDir(winRoot..'\\Fonts') end
-        addDir('C:\\Windows\\Fonts')
-        local localApp=CS.System.Environment.GetEnvironmentVariable('LOCALAPPDATA')
-        if type(localApp)=='string' and localApp~='' then addDir(localApp..'\\Microsoft\\Windows\\Fonts') end
-        local names={'msyh.ttc','msyh.ttf','simhei.ttf','simsun.ttc','msgothic.ttc','meiryo.ttc','YuGothM.ttc','malgun.ttf','seguisym.ttf','segoeui.ttf','arial.ttf'}
+        if type(winRoot)=='string' and winRoot~='' then isWin=true;addDir(winRoot..'\\Fonts') end
+        if isWin then
+            addDir('C:\\Windows\\Fonts')
+            local localApp=CS.System.Environment.GetEnvironmentVariable('LOCALAPPDATA')
+            if type(localApp)=='string' and localApp~='' then addDir(localApp..'\\Microsoft\\Windows\\Fonts') end
+        else
+            addDir('/system/fonts')
+            addDir('/product/fonts')
+            addDir('/system/product/fonts')
+            addDir('/usr/share/fonts/opentype/noto')
+            addDir('/usr/share/fonts/truetype/noto')
+            addDir('/usr/share/fonts')
+        end
+        local names=isWin and {
+            'msyh.ttc','msyh.ttf','simhei.ttf','simsun.ttc','msgothic.ttc','meiryo.ttc',
+            'YuGothM.ttc','malgun.ttf','seguisym.ttf','segoeui.ttf','arial.ttf'
+        } or {
+            'NotoSansCJK-Regular.ttc','NotoSansSC-Regular.otf','NotoSansSC-Regular.ttf',
+            'NotoSansJP-Regular.otf','NotoSansKR-Regular.otf','DroidSansFallback.ttf',
+            'MiSans-Regular.ttf','HarmonyOS_Sans_SC_Regular.ttf','Roboto-Regular.ttf'
+        }
+        local join=isWin and '\\' or '/'
         local paths={}
         for _,dir in ipairs(dirs) do
             for _,name in ipairs(names) do
-                local candidate=dir..'\\'..name
-                if CS.System.IO.File.Exists(candidate) then paths[#paths+1]=candidate end
+                local candidate=dir..join..name
+                local okEx,exists=pcall(CS.System.IO.File.Exists,candidate)
+                if okEx and exists then paths[#paths+1]=candidate end
             end
         end
-        font._hybridCandidates=paths
-        font._hybridAssets={}
+        UnityBridge._hybridCandidates=paths
     end
-    local assets,paths=font._hybridAssets,font._hybridCandidates
+    UnityBridge._hybridAssetsBySize=UnityBridge._hybridAssetsBySize or {}
+    local sizeKey=tostring(font.pixel_size)
+    local assets=UnityBridge._hybridAssetsBySize[sizeKey]
+    if not assets then assets={};UnityBridge._hybridAssetsBySize[sizeKey]=assets end
+    local paths=UnityBridge._hybridCandidates
     local remaining=needed
     local side=1024
     while side<font.pixel_size*2+8 do side=side*2 end
     for idx=1,#paths do
         if #remaining==0 then break end
         local asset=assets[idx]
+        if asset and asset.Equals and asset:Equals(nil) then asset=nil;assets[idx]=nil end
         if asset==nil then
             xlua.load_assembly('UnityEngine.TextCoreFontEngineModule')
             xlua.load_assembly('UnityEngine.TextCoreTextEngineModule')
