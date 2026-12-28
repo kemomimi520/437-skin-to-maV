@@ -1,9 +1,10 @@
 """Lossless optional UI atlas; source definitions and painter order stay intact."""
 import hashlib
-import io
 from pathlib import Path
 
 from PIL import Image
+
+from .assets import png_bytes
 
 
 def atlas_storage(profile, skin):
@@ -97,7 +98,7 @@ def build_ui_atlas(entries, directory, *, limit=2048, gutter=2):
             for dx,sx in ((-gutter,0),(w,w-1)):
                 for dy,sy in ((-gutter,0),(h,h-1)):
                     atlas.paste(image.getpixel((sx,sy)),(x+dx,y+dy,x+dx+gutter,y+dy+gutter))
-        encoded=io.BytesIO();atlas.save(encoded,format='PNG');blob=encoded.getvalue()
+        blob=png_bytes(atlas)
         digest=hashlib.sha256(blob).hexdigest();file='ui-atlas-'+digest[:24]+'.png'
         (directory/file).write_bytes(blob)
         for name,x,y in page['items']:

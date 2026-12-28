@@ -20,13 +20,16 @@ function LegacyClock.Build(source)
     end
     return points
 end
-function LegacyClock.Time(points,value)
+function LegacyClock.ExactTime(points,value)
     local beat=LegacyClock.Beat(value);local lo,hi=1,#points
     while lo<hi do
         local mid=(lo+hi+1)//2
         if points[mid].beat<=beat then lo=mid else hi=mid-1 end
     end
     local point=points[lo]
-    local offset=point.offset+(beat-point.beat)*point.length
+    return point.offset+(beat-point.beat)*point.length
+end
+function LegacyClock.Time(points,value)
+    local offset=LegacyClock.ExactTime(points,value)
     return offset<0 and math.ceil(offset) or math.floor(offset)
 end

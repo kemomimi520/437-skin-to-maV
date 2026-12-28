@@ -13,21 +13,136 @@ local function nativeSourceRetainedFactory(factory)
     return factory=='part3' or factory=='scale3part3' or factory=='tile3'
 end
 local function sourceCarrierId(carrier)
-    -- Native carriers expose UnityEngine.Object.GetInstanceID.  The pure Lua
-    -- regression shim intentionally uses plain tables; keep the lookup
-    -- identity-only and avoid making the production path depend on a helper
-    -- absent from that shim.
-    local ok,id=pcall(function() return carrier:GetInstanceID() end)
-    return ok and id or tostring(carrier)
+    if carrier==nil then return nil end
+    if type(carrier)=='table' then
+        local fn=carrier.GetInstanceID
+        if type(fn)=='function' then
+            local ok,id=pcall(fn,carrier)
+            if ok and id~=nil then return id end
+        end
+        return carrier
+    end
+    return carrier
+end
+local ghostCompTypes,ghostCompTypesResolved
+local function resolveGhostCompTypes()
+    if ghostCompTypesResolved then return ghostCompTypes end
+    ghostCompTypesResolved=true
+    local list={}
+    pcall(function()
+        if xlua and xlua.load_assembly then
+            pcall(xlua.load_assembly,'Assembly-CSharp')
+            pcall(xlua.load_assembly,'Framework')
+        end
+        local M=CS and CS.Malody
+        local PK=M and M.Scene and M.Scene.Play and M.Scene.Play.PlayKeyTrackScaledObject
+        if PK and typeof and typeof(PK)~=nil then list[#list+1]=typeof(PK) end
+        local OS=M and M.UI and M.UI.UIOffsetScale
+        if OS and typeof and typeof(OS)~=nil then list[#list+1]=typeof(OS) end
+        local SR=M and M.UI and M.UI.UISpriteRect
+        if SR and typeof and typeof(SR)~=nil then list[#list+1]=typeof(SR) end
+    end)
+    ghostCompTypes=#list>0 and list or false
+    return ghostCompTypes
+end
+local function disableGhostNoteComponents(row)
+    if not row or row._ghost_disabled then return end
+    local types=resolveGhostCompTypes()
+    if not types then row._ghost_disabled=true;return end
+    local obj=row.object
+    if not obj then return end
+    local saved=row._ghost_comps
+    if not saved then
+        saved={}
+        local seen={}
+        local function addComp(c)
+            if c and not seen[c] and not (c.Equals and c:Equals(nil)) then
+                seen[c]=true
+                saved[#saved+1]={comp=c,enabled=c.enabled}
+            end
+        end
+        local function visit(tr)
+            if not tr then return end
+            local g=tr.gameObject
+            if g and g.GetComponent then
+                for i=1,#types do
+                    local ok,c=pcall(g.GetComponent,g,types[i])
+                    if ok and c then addComp(c) end
+                end
+            end
+            local cc=tr.childCount
+            if cc and tr.GetChild then
+                for i=0,cc-1 do visit(tr:GetChild(i)) end
+            end
+        end
+        if obj.transform and obj.transform.GetChild then
+            visit(obj.transform)
+        else
+            local note=row.note
+            local targets={obj,note and note.body and note.body.gameObject,note and note.head and note.head.gameObject,
+                note and note.tail and note.tail.gameObject,note and note.overlap and note.overlap.gameObject,
+                note and note.rearOverlap and note.rearOverlap.gameObject}
+            for _,g in ipairs(targets) do
+                if g and g.GetComponent then
+                    for i=1,#types do
+                        local ok,c=pcall(g.GetComponent,g,types[i])
+                        if ok and c then addComp(c) end
+                    end
+                end
+            end
+        end
+        row._ghost_comps=saved
+    end
+    for i=1,#saved do
+        local c=saved[i].comp
+        if c and not (c.Equals and c:Equals(nil)) and c.enabled~=false then
+            c.enabled=false
+        end
+    end
+    row._ghost_disabled=true
+end
+local function restoreGhostNoteComponents(row)
+    local saved=row and row._ghost_comps
+    if not saved then return end
+    for i=1,#saved do
+        local entry=saved[i]
+        local c=entry.comp
+        if c and not (c.Equals and c:Equals(nil)) then
+            c.enabled=entry.enabled
+        end
+    end
+    row._ghost_disabled=false
+end
+local function recipeConstantSize(recipe)
+    local ls,le=recipe.legacy_size_start,recipe.legacy_size_end
+    if not ls then return true end
+    if not le then return false end
+    return ls[1]==le[1] and ls[2]==le[2]
 end
 local function initNativeSourcePool(data)
     local U=CS.UnityEngine
     if sourcePool then
         for _,row in pairs(sourcePool.slots) do
+            restoreGhostNoteComponents(row)
             if row.part3Mesh then NativeSourcePart3Mesh.Dispose(row) end
+        end
+        if NativeSourcePart3Mesh then
+            if NativeSourcePart3Mesh.ClearHwPlane then NativeSourcePart3Mesh.ClearHwPlane() end
+            if NativeSourcePart3Mesh.ClearMaterialCache then NativeSourcePart3Mesh.ClearMaterialCache() end
         end
         for _,row in pairs(sourcePool.masked) do
             if not row.renderer:Equals(nil) then row.renderer.enabled=row.enabled end
+        end
+        if sourcePool.saved_layer_window then
+            local sw=sourcePool.saved_layer_window
+            if sw.layer and not (sw.layer.Equals and sw.layer:Equals(nil)) then
+                pcall(function()
+                    sw.layer.judgeWindowUp=sw.judgeUp
+                    sw.layer.judgeWindowDown=sw.judgeDown
+                    sw.layer.displayWindowUpY=sw.dispUp
+                    sw.layer.displayWindowDownY=sw.dispDown
+                end)
+            end
         end
         if sourcePool.root and not sourcePool.root:Equals(nil) then U.Object.Destroy(sourcePool.root) end
     end
@@ -97,6 +212,23 @@ end
 local function nativeSourcePoolReady()
     return sourcePool and sourcePool.input~=nil
 end
+local function collapseSourceLayerWindow(pool)
+    local sw=pool and pool.saved_layer_window
+    if not sw then return end
+    local layer=sw.layer
+    if not layer or (layer.Equals and layer:Equals(nil)) then return end
+    if layer.displayWindowUpY~=-1e9 or layer.judgeWindowUp~=-1e9 then
+        layer.judgeWindowUp=-1e9
+        layer.judgeWindowDown=1e9
+        layer.displayWindowUpY=-1e9
+        layer.displayWindowDownY=1e9
+    end
+end
+local function nativeSourcePoolReassertLayerWindow()
+    if sourcePool and sourcePool.saved_layer_window then
+        pcall(collapseSourceLayerWindow,sourcePool)
+    end
+end
 local function sourcePoolObjects(pool,layer)
     local U=CS.UnityEngine
     local template
@@ -130,6 +262,57 @@ local function sourcePoolObjects(pool,layer)
         assert(pool.noteCamera,'Original note camera missing for projected legacy geometry')
     end
     pool.headMode=CS.System.Enum.Parse(typeof(CS.Malody.Scene.Play.Note.PlayNoteHoldRuntime.HeadType),'None')
+    pool.laneSpriteCache={}
+    pool.prewarm={}
+    if pool.config.motion and pool.config.motion.legacy_play_plane and pool.scroll and pool.scroll.notes then
+        local totalNotes=0
+        for _ in pairs(pool.scroll.notes) do
+            totalNotes=totalNotes+1
+            if totalNotes>=36 then break end
+        end
+        if totalNotes>8 then
+            local preCount=math.min(pool.config.capacity,math.max(16,math.min(totalNotes,36)))
+            pcall(function()
+                local keySkinType=typeof(CS.Malody.Scene.Play.Note.PlayNoteKeySkin)
+                for i=1,preCount do
+                    local obj=U.Object.Instantiate(template,rect,false)
+                    obj:SetActive(false)
+                    local note=obj:GetComponent(keySkinType)
+                    if note then
+                        pool.prewarm[#pool.prewarm+1]={object=obj,note=note,note_id=note:GetInstanceID()}
+                    else
+                        U.Object.Destroy(obj)
+                    end
+                end
+            end)
+        end
+        if NativeSourcePart3Mesh then
+            if NativeSourcePart3Mesh.Warmup then pcall(NativeSourcePart3Mesh.Warmup) end
+            if NativeSourcePart3Mesh.EnsureHwPlane and pool.noteCamera then
+                pcall(NativeSourcePart3Mesh.EnsureHwPlane,pool.noteCamera,pool.config.motion.legacy_play_plane,rect)
+            end
+        end
+        -- Our hardware-plane source pool owns 100% of note visuals. Collapse
+        -- NoteLayer's public visual graphic retention window so maV does not
+        -- instantiate/update hidden PlayNoteKey visuals + UISpriteRects every
+        -- frame. onAfterUpdate, ProcessedNoteKey carriers, JudgeLogicKey,
+        -- Score, Replay and eligibility remain completely untouched.
+        pcall(function()
+            if type(layer.judgeWindowUp)=='number' and type(layer.displayWindowUpY)=='number' then
+                pool.saved_layer_window={
+                    layer=layer,
+                    judgeUp=layer.judgeWindowUp,
+                    judgeDown=layer.judgeWindowDown,
+                    dispUp=layer.displayWindowUpY,
+                    dispDown=layer.displayWindowDownY,
+                }
+                layer.judgeWindowUp=-1e9
+                layer.judgeWindowDown=1e9
+                layer.displayWindowUpY=-1e9
+                layer.displayWindowDownY=1e9
+            end
+        end)
+    end
 end
 local function sourcePoolPolicy(pool,note,carrier)
     if not pool.stateField then
@@ -290,19 +473,23 @@ local function applySourceNoteVisual(row,recipe)
     -- renderer so both the mesh path and the retained Scale3 path receive the
     -- same value on pool reuse.
     local hex=recipe.note_color or '#FFFFFF'
-    assert(type(hex)=='string' and #hex==7 and hex:match('^#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$'),
-        'Native source note colour is not a six-digit RGB value')
-    local r=tonumber(hex:sub(2,3),16)/255
-    local g=tonumber(hex:sub(4,5),16)/255
-    local b=tonumber(hex:sub(6,7),16)/255
-    local a=math.max(0,math.min(100,recipe.note_opacity or 100))/100
-    local color
-    if CS.UnityEngine.Color then color=CS.UnityEngine.Color(r,g,b,a)
-    else color={r=r,g=g,b=b,a=a} -- pure-Lua regression shim
+    local op=recipe.note_opacity or 100
+    local color=recipe._cached_color
+    if not color or recipe._cached_hex~=hex or recipe._cached_op~=op then
+        assert(type(hex)=='string' and #hex==7 and hex:match('^#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$'),
+            'Native source note colour is not a six-digit RGB value')
+        local r=tonumber(hex:sub(2,3),16)/255
+        local g=tonumber(hex:sub(4,5),16)/255
+        local b=tonumber(hex:sub(6,7),16)/255
+        local a=math.max(0,math.min(100,op))/100
+        if CS.UnityEngine.Color then color=CS.UnityEngine.Color(r,g,b,a)
+        else color={r=r,g=g,b=b,a=a} -- pure-Lua regression shim
+        end
+        recipe._cached_color=color;recipe._cached_hex=hex;recipe._cached_op=op
     end
-    for _,renderer in ipairs({row.note.body,row.note.tail,row.note.head,row.note.overlap,row.note.rearOverlap}) do
-        renderer.color=color
-    end
+    local note=row.note
+    note.body.color=color;note.tail.color=color;note.head.color=color
+    note.overlap.color=color;note.rearOverlap.color=color
 end
 
 -- Part3 attaches three independent 437 submissions as body, head, tail.
@@ -343,6 +530,7 @@ local function applySourceSorting(row,force)
             if part and part.renderer then
                 part.renderer.sortingLayerID=layerId
                 part.renderer.sortingOrder=base+index-1
+                part.slid=layerId;part.sord=base+index-1
             end
         end
         if row.part3Mesh.renderer then
@@ -362,13 +550,10 @@ local function sourcePart3Visibility(row,visible)
     if row.object then row.object:SetActive(visible) end
     local state=row.part3Mesh
     if state then
-        for _,part in ipairs({state.body,state.head,state.tail}) do
-            if part and part.object then
-                local act=visible and part.draw_visible~=false
-                part.object:SetActive(act)
-                part.last_active=act
-            end
-        end
+        local b,h,t=state.body,state.head,state.tail
+        if b and b.object then local act=visible and b.draw_visible~=false;if b.last_active~=act then b.object:SetActive(act);b.last_active=act end end
+        if h and h.object then local act=visible and h.draw_visible~=false;if h.last_active~=act then h.object:SetActive(act);h.last_active=act end end
+        if t and t.object then local act=visible and t.draw_visible~=false;if t.last_active~=act then t.object:SetActive(act);t.last_active=act end end
     end
     row.visible=visible
 end
@@ -416,7 +601,25 @@ local function sourceLaneTravel(pool,recipe,lane)
     if recipe.start_y and recipe.end_y then return recipe.start_y-recipe.end_y end
     return pool.config.motion.travel_720
 end
-local function sourcePoolMove(pool,row,n,current)
+-- Keep this calculation lazy. The projected path returns before it needs
+-- any RectTransform units, including on every frame of a long note.
+local function sourceLaneUnit(pool,n,rect,recipe)
+    local S=CS.UnityEngine and CS.UnityEngine.Screen
+    local sw,sh=S and S.width,S and S.height
+    local units=pool.laneUnits
+    if sw and sh and units and pool.unitSw==sw and pool.unitSh==sh and units[n.lane] then
+        return units[n.lane]
+    end
+    local unit=rect.rect.width/recipe.lane_width_720
+    if sw and sh then
+        if not units or pool.unitSw~=sw or pool.unitSh~=sh then
+            units={};pool.laneUnits=units;pool.unitSw=sw;pool.unitSh=sh
+        end
+        units[n.lane]=unit
+    end
+    return unit
+end
+local function sourcePoolMove(pool,row,n,current,hwPre)
     if not pool.config.motion then return end
     local recipe=scale3Recipes[n.lane]
     if sourceGroupedMoveCanSkip(pool,row,n,recipe,current) then return end
@@ -432,24 +635,6 @@ local function sourcePoolMove(pool,row,n,current)
     else
         rect=row.rectNoteRange
         if not rect then rect=row.note.rectNoteRange;row.rectNoteRange=rect end
-    end
-    local function resolveUnit()
-        if unit then return unit end
-        local S=CS.UnityEngine and CS.UnityEngine.Screen
-        local sw,sh=S and S.width,S and S.height
-        local units=pool.laneUnits
-        if sw and sh and units and pool.unitSw==sw and pool.unitSh==sh and units[n.lane] then
-            unit=units[n.lane]
-        else
-            unit=rect.rect.width/recipe.lane_width_720
-            if sw and sh then
-                if not units or pool.unitSw~=sw or pool.unitSh~=sh then
-                    units={};pool.laneUnits=units;pool.unitSw=sw;pool.unitSh=sh
-                end
-                units[n.lane]=unit
-            end
-        end
-        return unit
     end
     local head,tail,part3State,part3Geometry,canSaveRigid,isHold,hidden
     if nativeSourceRetainedFactory(recipe.factory) then
@@ -468,12 +653,27 @@ local function sourcePoolMove(pool,row,n,current)
             tail=headRatio
         end
         local plane=pool.config.motion.legacy_play_plane
-        local rigidReady=not hidden and plane and plane.default_2d and
-            not recipe.legacy_size_start and recipe.start_x and recipe.end_x and
-            nativeSourcePart3Factory(recipe.factory) and row.part3Mesh and row.part3Mesh.projectionRoot and
+        local hwRigidReady=not hidden and plane and
+            recipeConstantSize(recipe) and recipe.start_x and recipe.end_x and
+            (recipe.factory or 'part3')=='part3' and row.part3Mesh and row.part3Mesh.projectionRoot and
             not (state and (state.held or state.hidden)) and
             ((not isHold and n.display_y<=current+pool.config.distance) or
              (isHold and n.end_y<=current+pool.config.distance))
+        if plane and recipe.legacy_projected and
+                (recipe.factory or 'part3')=='part3' and recipe.start_x and recipe.end_x and
+                row.part3Mesh and NativeSourcePart3Mesh and NativeSourcePart3Mesh.UpdateHwNote then
+            if hidden then
+                LegacyLifetime.Visibility(pool.lifetime,row.module,false)
+                sourcePart3Visibility(row,false)
+            end
+            local rootT=pool.rootTransform or pool.root.transform
+            local srcHeadY=(state and state.head) or n.display_y
+            if NativeSourcePart3Mesh.UpdateHwNote(row,recipe,n,isHold,headRatio,tail,hidden,
+                    hwRigidReady,srcHeadY,current,pool.config.distance,plane,pool.noteCamera,rootT,hwPre) then
+                return
+            end
+        end
+        local rigidReady=hwRigidReady and plane.default_2d
         canSaveRigid=rigidReady
         local p3=row.p3Rigid
         if rigidReady and p3 and p3.carrier==row.carrier and p3.recipe==recipe and
@@ -537,13 +737,17 @@ local function sourcePoolMove(pool,row,n,current)
         -- otherwise nonuniform Key skin can have a zero-length lane, so the
         -- shared validation travel is not the lane's actual local motion.
         local laneTravel=(recipe.start_y or pool.config.motion.travel_720)-(recipe.end_y or 0)
-        head=NativeSourcePart3.Position(laneTravel,0,head)*resolveUnit()
-        tail=NativeSourcePart3.Position(laneTravel,0,tail)*resolveUnit()
+        unit=unit or sourceLaneUnit(pool,n,rect,recipe)
+        head=NativeSourcePart3.Position(laneTravel,0,head)*unit
+        tail=NativeSourcePart3.Position(laneTravel,0,tail)*unit
         if hidden then
             LegacyLifetime.Visibility(pool.lifetime,row.module,false)
             sourcePart3Visibility(row,false)
         end
-    else head,tail=NativeSourceMotion.Range(pool.config.motion,n,current,pool.config.distance,resolveUnit(),sourceLaneTravel(pool,recipe,n.lane)) end
+    else
+        unit=unit or sourceLaneUnit(pool,n,rect,recipe)
+        head,tail=NativeSourceMotion.Range(pool.config.motion,n,current,pool.config.distance,unit,sourceLaneTravel(pool,recipe,n.lane))
+    end
     local changed=true
     local ownsProjectedMesh=nativeSourcePart3Factory(recipe.factory) and part3Geometry and row.part3Mesh
     local skipNativeRange=ownsProjectedMesh and recipe.legacy_projected==true and pool.config.motion.legacy_play_plane~=nil
@@ -563,7 +767,7 @@ local function sourcePoolMove(pool,row,n,current)
     end
     if ownsProjectedMesh then
         local rootT=pool.rootTransform or pool.root.transform
-        NativeSourcePart3Mesh.Update(row,recipe,part3Geometry,resolveUnit(),
+        NativeSourcePart3Mesh.Update(row,recipe,part3Geometry,unit,
             pool.config.motion.legacy_play_plane,pool.noteCamera,rootT)
         if canSaveRigid and NativeSourcePart3Mesh.Displacement then
             local dxSpan,dySpan,dzSpan=NativeSourcePart3Mesh.Displacement(pool.noteCamera,rootT,rect,
@@ -575,14 +779,21 @@ local function sourcePoolMove(pool,row,n,current)
         end
     end
 end
-local function sourcePoolSlot(pool,module,carrier,lane,n,current)
+local function sourcePoolSlot(pool,module,carrier,lane,n,current,hwPre)
     local row=pool.slots[module]
     if not row then
         assert(module<=pool.config.capacity,'Source visual pool exceeds its native sorting range')
-        local object=CS.UnityEngine.Object.Instantiate(pool.template,pool.root.transform,false)
+        local object,note,noteId
+        if pool.prewarm and #pool.prewarm>0 then
+            local pw=pool.prewarm[#pool.prewarm];pool.prewarm[#pool.prewarm]=nil
+            object,note,noteId=pw.object,pw.note,pw.note_id
+        else
+            object=CS.UnityEngine.Object.Instantiate(pool.template,pool.root.transform,false)
+            note=assert(object:GetComponent(typeof(CS.Malody.Scene.Play.Note.PlayNoteKeySkin)))
+            noteId=note:GetInstanceID()
+        end
         object.name='legacy-source-native-note-'..module
-        local note=assert(object:GetComponent(typeof(CS.Malody.Scene.Play.Note.PlayNoteKeySkin)))
-        row={object=object,note=note,note_id=note:GetInstanceID(),module=module};pool.slots[module]=row
+        row={object=object,note=note,note_id=noteId,module=module};pool.slots[module]=row
         if nativeSourceRetainedFactory(scale3Recipes[lane].factory) then
             local ok,layout=pcall(function()
                 return note.body:GetComponent(typeof(CS.Malody.UI.UISpriteRect))
@@ -598,11 +809,65 @@ local function sourcePoolSlot(pool,module,carrier,lane,n,current)
     row.cached_depth=nil
     row.fast_ready_ver=nil
     row.rigid_style_ver=nil
+    row.hw_style_ver=nil
+    row.p3Rigid=nil
+    row.hwRigid=nil
     row.slot_ver=(row.slot_ver or 0)+1
     local recipe=scale3Recipes[lane]
+    local isHold=n.endtime>n.time
     row.chord=n.chord==true
     if row.part3Mesh and not nativeSourcePart3Factory(recipe.factory) then
+        restoreGhostNoteComponents(row)
         NativeSourcePart3Mesh.Dispose(row)
+    end
+    local canReuseMode=((pool.input.native_mods or 0)&~1)==0
+    -- A tap and a hold on the same lane can bind different head art
+    -- (tex and tex5). Never populate one from the other on a recycled slot.
+    local cacheKey=isHold and -lane or lane
+    local lc=pool.laneSpriteCache and pool.laneSpriteCache[cacheKey]
+    local laneSpritesReady=(row.init_lane==lane and row.init_hold==isHold)
+        or (lc~=nil and lc.bodySprite~=nil
+            and (lc.overlapSprite~=nil or (isHold and recipe.head_file or recipe.tap_head_file)~=nil)
+            and (not isHold or lc.rearSprite~=nil or recipe.tail_file~=nil)
+            and (not row.chord or not recipe.chord_head_uv or lc.headSprite~=nil or recipe.chord_head_file~=nil))
+    local sameMeshReuse=(row.part3Mesh~=nil and recipe.legacy_projected==true
+        and nativeSourcePart3Factory(recipe.factory)
+        and canReuseMode and laneSpritesReady
+        and row.note.body and row.note.body.sprite~=nil)
+    if sameMeshReuse then
+        if not row.visible then row.object:SetActive(true);row.visible=true end
+        if (row.init_lane~=lane or row.init_hold~=isHold) and lc then
+            local nt=row.note
+            if lc.bodySprite and nt.body.sprite~=lc.bodySprite then nt.body.sprite=lc.bodySprite end
+            if nt.overlap.sprite~=lc.overlapSprite then nt.overlap.sprite=lc.overlapSprite end
+            if nt.head.sprite~=lc.headSprite then nt.head.sprite=lc.headSprite end
+            if nt.rearOverlap.sprite~=lc.rearSprite then nt.rearOverlap.sprite=lc.rearSprite end
+            local hex=recipe.note_color or '#FFFFFF';local op=recipe.note_opacity or 100
+            if row.init_color_hex~=hex or row.init_color_op~=op then
+                applySourceNoteVisual(row,recipe)
+                row.init_color_hex=hex;row.init_color_op=op
+            end
+            row.init_lane=lane
+        end
+        row.init_hold=isHold
+        NATIVE_SOURCE_POOL.links_preserved=NATIVE_SOURCE_POOL.links_preserved+1
+        row.carrier=carrier;row.lane=lane
+        row.sortingBase=pool.config.base+(module-1)*5
+        local rootT=pool.rootTransform or pool.root.transform
+        local plane=pool.config.motion and pool.config.motion.legacy_play_plane
+        local hw=hwPre or ((plane and (recipe.factory or 'part3')=='part3'
+            and NativeSourcePart3Mesh.EnsureHwPlane)
+            and NativeSourcePart3Mesh.EnsureHwPlane(pool.noteCamera,plane,rootT) or nil)
+        if row.part3Mesh.ensured_chord~=row.chord or row.part3Mesh.ensured_recipe~=recipe or row.part3Mesh.ensured_tail~=isHold then
+            NativeSourcePart3Mesh.Ensure(row,recipe,isHold,hw and hw.tr or rootT)
+        else
+            row.part3Mesh.ensured_carrier=carrier
+            row.part3Mesh._last_mver=nil;row.part3Mesh._last_hr=nil;row.part3Mesh._last_tr=nil;row.part3Mesh._last_vis=nil;row.part3Mesh._last_hold=nil
+        end
+        disableGhostNoteComponents(row)
+        sourcePoolMove(pool,row,n,current,hw)
+        applySourceSorting(row,false)
+        return row
     end
     if recipe.factory=='scale3' then prepareScale3Admission(row.note,carrier,lane) end
     local before=NativeSourceInput.Get(carrier,'get_NoteObject')
@@ -616,39 +881,64 @@ local function sourcePoolSlot(pool,module,carrier,lane,n,current)
     end
     NATIVE_SOURCE_POOL.links_preserved=NATIVE_SOURCE_POOL.links_preserved+1
     applySourceNoteVisual(row,recipe)
+    row.init_color_hex=recipe.note_color or '#FFFFFF';row.init_color_op=recipe.note_opacity or 100
     local angle=recipe.rotate or 0
-    if angle~=0 then
-        local rotation=CS.UnityEngine.Quaternion.Euler(0,0,-angle)
-        for _,renderer in ipairs({row.note.body,row.note.tail,row.note.head,row.note.overlap,row.note.rearOverlap}) do
-            renderer.transform.localRotation=rotation
+    if (row.last_angle or 0)~=angle then
+        local rotation=recipe._cached_rot
+        if not rotation or recipe._cached_angle~=angle then
+            rotation=CS.UnityEngine.Quaternion.Euler(0,0,-angle)
+            recipe._cached_rot=rotation;recipe._cached_angle=angle
         end
+        local note=row.note
+        note.body.transform.localRotation=rotation
+        note.tail.transform.localRotation=rotation
+        note.head.transform.localRotation=rotation
+        note.overlap.transform.localRotation=rotation
+        note.rearOverlap.transform.localRotation=rotation
+        row.last_angle=angle
     end
     -- The original tap has no hold-runtime owner. Only an LN needs its owned
     -- visual policy adjusted; a missing/mismatched LN owner remains an error.
-    if n.endtime>n.time then sourcePoolPolicy(pool,row.note,carrier) end
+    if isHold then sourcePoolPolicy(pool,row.note,carrier) end
     row.note:UpdateObject()
     NATIVE_SOURCE_POOL.cpp_updates=NATIVE_SOURCE_POOL.cpp_updates+1
-    if nativeSourcePart3Factory(recipe.factory) and nativePart3MeshAvailable(row) then
-        NativeSourcePart3Mesh.Ensure(row,recipe,n.endtime>n.time,pool.rootTransform or pool.root.transform)
+    row.carrier=carrier;row.lane=lane;row.init_lane=lane;row.init_hold=isHold
+    if recipe.legacy_projected and pool.laneSpriteCache and row.note.body and row.note.body.sprite then
+        local cache=pool.laneSpriteCache[cacheKey]
+        if not cache then cache={};pool.laneSpriteCache[cacheKey]=cache end
+        cache.bodySprite=cache.bodySprite or row.note.body.sprite
+        cache.overlapSprite=cache.overlapSprite or (row.note.overlap and row.note.overlap.sprite)
+        cache.headSprite=cache.headSprite or (row.note.head and row.note.head.sprite)
+        cache.rearSprite=cache.rearSprite or (row.note.rearOverlap and row.note.rearOverlap.sprite)
     end
-    sourcePoolMove(pool,row,n,current)
+    row.sortingBase=pool.config.base+(module-1)*5
+    if nativeSourcePart3Factory(recipe.factory) and nativePart3MeshAvailable(row) then
+        local rootT=pool.rootTransform or pool.root.transform
+        local plane=pool.config.motion and pool.config.motion.legacy_play_plane
+        local hw=hwPre or ((plane and recipe.legacy_projected and (recipe.factory or 'part3')=='part3'
+            and NativeSourcePart3Mesh.EnsureHwPlane)
+            and NativeSourcePart3Mesh.EnsureHwPlane(pool.noteCamera,plane,rootT) or nil)
+        NativeSourcePart3Mesh.Ensure(row,recipe,isHold,hw and hw.tr or rootT)
+        if recipe.legacy_projected then disableGhostNoteComponents(row) end
+    end
+    sourcePoolMove(pool,row,n,current,hwPre)
     local sourceHeight
     if pool.config.motion and recipe.factory=='scale3' then
         sourceHeight=NativeSourceMotion.AdmittedHeight(pool.config.motion,n,scale3Recipes[lane].layout)
     end
     if recipe.factory=='scale3' then finishScale3Admission(row.note,carrier,lane,pool.layer,sourceHeight) end
-    row.carrier=carrier;row.lane=lane
-    row.sortingBase=pool.config.base+(module-1)*5
     applySourceSorting(row,true)
     return row
 end
 local function sourceSetVisible(row,visible)
     if row.visible~=visible then sourcePart3Visibility(row,visible) end
 end
-local function sourceHideHit(pool,carrier)
+local function sourceHideHit(pool,carrier,sourceNote)
     local found=false
     for module,row in pairs(pool.slots) do
-        if row.carrier and row.carrier:Equals(carrier) then
+        local match=(sourceNote~=nil and row.owner==sourceNote)
+            or (row.carrier~=nil and (row.carrier==carrier or ((sourceNote==nil or row.owner==nil) and row.carrier:Equals(carrier))))
+        if match then
             found=true
             local recipe=scale3Recipes[row.lane]
             -- Plain Part3 toggle 1 hides a completed retained head, NOT a
@@ -663,24 +953,25 @@ local function sourceHideHit(pool,carrier)
     end
     return found
 end
-local function nativeSourcePoolHit()
+local function nativeSourcePoolHit(event)
     if not sourcePool then return end
-    local event=Game:HitEvent()
+    event=event or Game:HitEvent()
     local grade=event:JudgeResult()
     if grade<1 or grade>4 then return end
-    local carrier=scale3HitCarrier(event)
+    local carrier=scale3HitCarrier(event,true)
     if not carrier then return end
-    local sourceNote=sourcePool.byCarrier and sourcePool.byCarrier[sourceCarrierId(carrier)]
+    local sourceNote=sourcePool.byCarrier and (sourcePool.byCarrier[carrier] or sourcePool.byCarrier[sourceCarrierId(carrier)])
     local sourceRecipe=sourceNote and scale3Recipes[sourceNote.lane]
     if (not sourceRecipe or nativeSourceRetainedFactory(sourceRecipe.factory)) and sourcePool.config.motion and
         (sourcePool.config.motion.scope=='legacy-linear-part3-v1' or sourcePool.config.motion.scope=='legacy-mixed-v1') then
-        sourcePool.events[#sourcePool.events+1]={carrier=carrier,grade=grade,time=event:Time(),
-            start=NativeSourceInput.Get(carrier,'get_StartOffset')}
+        local start=sourceNote and sourceNote._carrier_start
+        if start==nil then start=NativeSourceInput.Get(carrier,'get_StartOffset') end
+        sourcePool.events[#sourcePool.events+1]={carrier=carrier,note=sourceNote,grade=grade,time=event:Time(),start=start}
         return
     end
     if grade==4 then return end
-    if sourcePool.lifetime and sourceHideHit(sourcePool,carrier) then return end
-    for _,old in ipairs(sourcePool.pending) do if old:Equals(carrier) then return end end
+    if sourcePool.lifetime and sourceHideHit(sourcePool,carrier,sourceNote) then return end
+    for _,old in ipairs(sourcePool.pending) do if old==carrier or old:Equals(carrier) then return end end
     sourcePool.pending[#sourcePool.pending+1]=carrier
 end
 local function nativeSourcePoolInput(lane,kind,time)
@@ -717,14 +1008,21 @@ local function sourcePoolEvents(pool,judgeTime)
                 pool.heldByLane[event.lane]=nil
             end
         else
-            local found
-            for _,n in ipairs(pool.byStart[event.start] or {}) do
-                if pool.input.carriers[n.nid]:Equals(event.carrier) then found=n;break end
+            local found=event.note
+            if found then
+                local cand=pool.input.carriers[found.nid]
+                if not (cand and (cand==event.carrier or cand:Equals(event.carrier))) then found=nil end
+            end
+            if not found then
+                for _,n in ipairs(pool.byStart[event.start] or {}) do
+                    local cand=pool.input.carriers[n.nid]
+                    if cand==event.carrier or cand:Equals(event.carrier) then found=n;break end
+                end
             end
             assert(found,'Original Part3 hit has no source owner')
             local n=found;local recipe=scale3Recipes[n.lane]
             if not nativeSourceRetainedFactory(recipe.factory) then
-                if event.grade~=4 then sourceHideHit(pool,event.carrier) end
+                if event.grade~=4 then sourceHideHit(pool,event.carrier,n) end
             elseif n.endtime>n.time then
                 local state=pool.states[n.nid]
                 if not state then state={};pool.states[n.nid]=state end
@@ -737,7 +1035,7 @@ local function sourcePoolEvents(pool,judgeTime)
                 end
                 -- Capture in the first held Move. An invented fixed frame
                 -- interval changes retained distance and is not an old rule.
-            elseif event.grade~=4 and not sourceHideHit(pool,event.carrier) then
+            elseif event.grade~=4 and not sourceHideHit(pool,event.carrier,n) then
                 pool.pending[#pool.pending+1]=event.carrier
             end
         end
@@ -767,7 +1065,9 @@ local function buildPreloadedPoolState(pool,input)
         local start=n._carrier_start
         if start==nil then start=NativeSourceInput.Get(carrier,'get_StartOffset') end
         local bucket=byStart[start] or {};byStart[start]=bucket;bucket[#bucket+1]=n
-        byCarrier[sourceCarrierId(carrier)]=n
+        byCarrier[carrier]=n
+        local cid=sourceCarrierId(carrier)
+        if cid~=nil and cid~=carrier then byCarrier[cid]=n end
     end
     local lifetime=LegacyLifetime.New(scroll,pool.config.distance,pool.config.judge_ahead)
     return {input=input,scroll=scroll,byStart=byStart,byCarrier=byCarrier,lifetime=lifetime}
@@ -786,7 +1086,7 @@ local function preloadNativeSourcePool()
     local okBuild,pre=pcall(buildPreloadedPoolState,pool,input)
     if okBuild and pre then pool.preloaded=pre end
 end
-local function updateNativeSourcePool()
+local function updateNativeSourcePool(fc)
     local pool=sourcePool
     if not pool then return end
     if not pool.input then
@@ -817,23 +1117,37 @@ local function updateNativeSourcePool()
         end
     end
     if pool.config.motion and pool.config.motion.speed_source=='native-layer' then
-        local speed=NativeSourceInput.VisualSpeed(pool.input)
-        if speed~=pool.config.motion.speed then
-            pool.config.motion.speed=speed
-            pool.config.distance=632.5/scale3float(speed*scale3float(pool.config.motion.scale))
-            pool.lifetime.distance=pool.config.distance
-            if pool.groups then NativeSourceGroups.Reconfigure(pool.groups,pool.config.distance) end
+        local spTick=(pool._speed_tick or 0)+1;pool._speed_tick=spTick
+        if pool.config.motion.speed==nil or fc==nil or (spTick%8)==1 then
+            local speed=NativeSourceInput.VisualSpeed(pool.input)
+            if speed~=pool.config.motion.speed then
+                pool.config.motion.speed=speed
+                pool.config.distance=632.5/scale3float(speed*scale3float(pool.config.motion.scale))
+                pool.lifetime.distance=pool.config.distance
+                if pool.groups then NativeSourceGroups.Reconfigure(pool.groups,pool.config.distance) end
+            end
         end
+    end
+    if pool.saved_layer_window and (fc==nil or pool._window_period~=fc//16) then
+        pool._window_period=fc and fc//16
+        pcall(collapseSourceLayerWindow,pool)
     end
     local judgeTime,displayTime=NativeSourceInput.Times(pool.input)
     sourcePoolEvents(pool,judgeTime)
     local frame=LegacyLifetime.Step(pool.lifetime,judgeTime,displayTime,pool.frame)
     pool.frame=frame
     if pool.groups then NativeSourceGroups.Update(pool.groups,frame.display_y) end
+    local frameHw
+    if pool.config.motion and pool.config.motion.legacy_play_plane
+            and NativeSourcePart3Mesh and NativeSourcePart3Mesh.EnsureHwPlane then
+        local rootT=pool.rootTransform or pool.root.transform
+        frameHw=NativeSourcePart3Mesh.EnsureHwPlane(pool.noteCamera,pool.config.motion.legacy_play_plane,rootT,fc)
+        if frameHw then NativeSourcePart3Mesh.UpdateHwGroups(frameHw,frame.display_y,pool.config.distance) end
+    end
     for _,event in ipairs(frame.events) do
         if event.operation=='admit' then
             local n=event.note
-            local row=sourcePoolSlot(pool,event.module,assert(pool.input.carriers[n.nid]),n.lane,n,frame.display_y)
+            local row=sourcePoolSlot(pool,event.module,assert(pool.input.carriers[n.nid]),n.lane,n,frame.display_y,frameHw)
             row.owner=n
             NATIVE_SOURCE_POOL.admitted=NATIVE_SOURCE_POOL.admitted+1
         else
@@ -845,26 +1159,85 @@ local function updateNativeSourcePool()
         if sourceHideHit(pool,pool.pending[i]) then table.remove(pool.pending,i) end
     end
     local visible=0
-    for _,entry in ipairs(frame.drawables) do
-        local row=assert(pool.slots[entry.module]);local draw=entry.slot.busy
+    local updates=0
+    local dispY=frame.display_y
+    local dist=pool.config.distance
+    local farBound=dispY+dist
+    local drawables=frame.drawables
+    local slots=pool.slots
+    local states=pool.states
+    local recipes=scale3Recipes
+    local hasGroups=pool.groups~=nil
+    for i=1,#drawables do
+        local entry=drawables[i]
+        local row=assert(slots[entry.module]);local draw=entry.slot.busy
         assert(row.owner==entry.note,'Source drawable lost its first-free slot owner')
-        sourceSetVisible(row,draw)
+        if row.visible~=draw then sourceSetVisible(row,draw) end
         if draw then
-            local recipe=scale3Recipes[entry.note.lane]
+            local n=entry.note
+            local recipe=recipes[n.lane]
+            local hr=frameHw and row.hwRigid
+            if hr and hr.group and hr.epoch==hr.group.epoch and hr.dist==dist
+                    and hr.slot_ver==row.slot_ver and hr.recipe==recipe and hr.chord==row.chord
+                    and row.sortedBase==row.sortingBase and row.meshSortedBase==row.sortingBase then
+                local isHold=n.endtime>n.time
+                if hr.has_tail==isHold then
+                    local st=isHold and states[n.nid] or nil
+                    if not (st and (st.held or st.hidden)) and
+                            ((not isHold and n.display_y<=farBound) or (isHold and n.end_y<=farBound)) then
+                        if row.visible then visible=visible+1 end
+                        updates=updates+1
+                        goto next_drawable
+                    end
+                end
+            end
+            local ft=frameHw and row.hwTapFast
+            if ft and ft.hw==frameHw and ft.hw_ver==frameHw.ver and ft.slot_ver==row.slot_ver
+                    and ft.recipe==recipe and ft.chord==row.chord and ft.head.last_active==true
+                    and row.sortedBase==row.sortingBase and row.meshSortedBase==row.sortingBase
+                    and n.endtime<=n.time and row.visible~=false then
+                local f=scale3float
+                local hrVal=f((n.display_y-dispY)/dist)
+                local head=ft.head
+                local hwW=f(f(ft.dw*hrVal)+ft.w0)
+                local hwH=ft.dh==0 and ft.h0 or f(f(ft.dh*hrVal)+ft.h0)
+                local hx=f(f(ft.dx*hrVal)+ft.ex)
+                local hy=f(f(ft.dy*hrVal)+ft.ey)
+                if ft.ox~=0 then hx=f(hx+f(ft.ox*hwW)) end
+                if ft.oy~=0 then hy=f(hy+f(ft.oy*hwH)) end
+                local tr=ft.tr
+                if head._hw_px~=hx or head._hw_py~=hy then
+                    local pv=ft.pv
+                    pv.x=hx;pv.y=hy
+                    tr.localPosition=pv
+                    head._hw_px=hx;head._hw_py=hy
+                end
+                if head._hw_sx~=hwW or head._hw_sy~=hwH then
+                    local sv=ft.sv
+                    sv.x=hwW;sv.y=hwH
+                    tr.localScale=sv
+                    head._hw_sx=hwW;head._hw_sy=hwH
+                end
+                visible=visible+1
+                updates=updates+1
+                goto next_drawable
+            end
             local skipNative=(row.part3Mesh~=nil and recipe~=nil and recipe.legacy_projected==true)
-            if not pool.groups and not skipNative then
+            if not hasGroups and not skipNative then
                 row.note:UpdateObject();NATIVE_SOURCE_POOL.cpp_updates=NATIVE_SOURCE_POOL.cpp_updates+1
             end
             -- UpdateObject and native pool checkout can restore prefab order;
             -- repair it after the native update and before the frame is drawn.
-            sourcePoolMove(pool,row,entry.note,frame.display_y)
-            applySourceSorting(row,not pool.groups and not skipNative)
+            sourcePoolMove(pool,row,n,dispY,frameHw)
+            applySourceSorting(row,not hasGroups and not skipNative)
             if row.visible then visible=visible+1 end
-            NATIVE_SOURCE_POOL.updates=NATIVE_SOURCE_POOL.updates+1
+            updates=updates+1
         end
+        ::next_drawable::
     end
-    if NATIVE_SOURCE_DEBUG_MEMBERS and (#frame.events>0 or not pool.members) then sourcePoolMembers(pool,frame);pool.members=true end
     local stats=NATIVE_SOURCE_POOL
+    stats.updates=stats.updates+updates
+    if NATIVE_SOURCE_DEBUG_MEMBERS and (#frame.events>0 or not pool.members) then sourcePoolMembers(pool,frame);pool.members=true end
     stats.frames=stats.frames+1;stats.visible=visible;stats.active=#frame.active
     stats.judge_time=judgeTime;stats.display_time=displayTime;stats.source_y=frame.display_y
     stats.motion_speed=pool.config.motion and pool.config.motion.speed or 0;stats.motion_distance=pool.config.distance

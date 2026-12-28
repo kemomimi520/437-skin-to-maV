@@ -5,21 +5,16 @@ function LegacyScroll.Build(input)
     local clock
     if input.absolute then
         clock={}
-        for _,point in ipairs(input.timepoints or {}) do
+        for idx,point in ipairs(input.timepoints or {}) do
             local len=point.beat_length
             if type(len)=='number' and len>0 and len<math.huge then
                 clock[#clock+1]={beat=point.beat and LegacyClock.Beat(point.beat) or 0,
-                    offset=point.offset or 0,length=len}
+                    offset=point.offset or 0,length=len,idx=idx}
             end
         end
-        if #clock==0 then clock={{beat=0,offset=0,length=500}} end
-        table.sort(clock,function(a,b) return a.offset<b.offset end)
+        if #clock==0 then clock={{beat=0,offset=0,length=500,idx=1}} end
+        table.sort(clock,function(a,b) return a.offset==b.offset and a.idx<b.idx or a.offset<b.offset end)
     else clock=LegacyClock.Build(input.timepoints) end
-    local function offset(value)
-        local beat=LegacyClock.Beat(value);local selected=clock[1]
-        for i=2,#clock do if clock[i].beat>beat then break end;selected=clock[i] end
-        return selected.offset+(beat-selected.beat)*selected.length
-    end
     local ordered={}
     for _,n in ipairs(input.notes) do
         local beatVal=n.beat and LegacyClock.Beat(n.beat) or (n.time or 0)
@@ -31,7 +26,7 @@ function LegacyScroll.Build(input)
     end
     table.sort(ordered,function(a,b)
         if a.legacy_order and b.legacy_order then return a.legacy_order<b.legacy_order end
-        if input.absolute and not (a.beat~=b.beat) then
+        if input.absolute then
             return a.time==b.time and (a.source_order or a.nid)<(b.source_order or b.nid) or a.time<b.time
         end
         return a.beat==b.beat and (a.source_order or a.nid)<(b.source_order or b.nid) or a.beat<b.beat
@@ -56,7 +51,8 @@ function LegacyScroll.Build(input)
         for i,e in ipairs(input.effects or {}) do
             if input.absolute or (e.type==1 and (e.variant_type==2 or e.variant_type==3 or e.variant_type==4)
                     and type(e.value)=='number' and e.value==e.value and math.abs(e.value)<math.huge) then
-                events[#events+1]={offset=input.absolute and e.offset or offset(e.beat),kind=1,index=i,value=e.value}
+                local at=(input.absolute or e.use_native_offset) and e.offset or LegacyClock.ExactTime(clock,e.beat)
+                events[#events+1]={offset=at,kind=1,index=i,value=e.value}
             end
         end
         table.sort(events,function(a,b)
@@ -98,7 +94,7 @@ function LegacyScroll.Build(input)
         end
         notes[note.nid]=note
     end
-    return {base_beat_length=base,time_carriers=times,notes=notes,source_clock=clock}
+    return {base_beat_length=base,time_carriers=times,notes=notes,source_clock=clock,absolute=input.absolute}
 end
 function LegacyScroll.CarrierY(state,time)
     -- The original builder selects a time-carrier up to offset+1 ms, unlike

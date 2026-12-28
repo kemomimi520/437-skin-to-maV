@@ -128,6 +128,13 @@ def compile_ui_motion(binding, *, ratio, logical_height, issue, position_anchor=
                     motion['instant']=True
                 else:
                     motion['clock']='system'
+            elif max(times)<=-2000 and count==0:
+                # 437 audio prelude begins at -2000 ms; non-repeating atime
+                # actions ending at or before -2000 ms (such as static
+                # atime=(-3500,-3000) skews) are already terminal at scene
+                # entry. Apply immediately on Bind/Reset so they never flash
+                # unskewed during scene load or retry.
+                motion['instant']=True
             motions.append(motion)
         except (ValueError,IndexError,OverflowError) as exc:
             if str(exc)=='__rejected_single_scalar_size__':

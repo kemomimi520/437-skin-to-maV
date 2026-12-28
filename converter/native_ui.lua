@@ -1,6 +1,7 @@
 -- Ordinary Key UI only. The game owns chart parsing, note motion, input,
 -- judgement, score, replay and submission. No Free API or note callback.
 local active={}
+local inputActive={}
 local nativeChartPlayer
 local nativeIsPlayingGetter
 local function liveChartPlaying()
@@ -42,6 +43,14 @@ local function liveChartPlaying()
             for i=0,props.Length-1 do
                 local m=props[i]:GetGetMethod()
                 if m and m.Name=='get_IsPlaying' then
+                    local pName=props[i].Name
+                    if pName then
+                        local okP,vP=pcall(function() return nativeChartPlayer[pName] end)
+                        if okP and type(vP)=='boolean' then
+                            nativeIsPlayingGetter=function(p) return p[pName] end
+                            return vP
+                        end
+                    end
                     local okDel,del=pcall(function()
                         local open=CS.System.Type.GetType('System.Func`1')
                         local closed=open and open:MakeGenericType(typeof(CS.System.Boolean))
@@ -165,6 +174,11 @@ local function nativePrepareRuntimeData(data)
     if data._skip_next_prepare then data._skip_next_prepare=nil;return end
     for _,config in ipairs(data.configs or {}) do
         if config.branch_config and findNativeModule(config.marker) then
+            -- A missing optional field in the active configuration means
+            -- absent. Never inherit it from the default branch or a retry.
+            for _,other in ipairs(data.configs) do
+                for k in pairs(other.branch_config or {}) do data[k]=nil end
+            end
             for k,v in pairs(config.branch_config) do data[k]=v end
             break
         end
@@ -234,6 +248,14 @@ local function nativePrepareRuntimeData(data)
         end
     end
 end
+local syncHitsoundVolume,resetHitsoundState
+local function hasConfiguredHitsounds()
+    if #(DATA.hitsounds or {})>0 then return true end
+    for _,cfg in ipairs(DATA.configs or {}) do
+        if cfg.branch_config and #(cfg.branch_config.hitsounds or {})>0 then return true end
+    end
+    return false
+end
 if DATA.source_visual_pool then
     -- Original SkinScriptRuntime.OnStart(true) invokes its OWN OnRetry
     -- action. Init is not repeated on retry. Do not infer a new attempt from
@@ -246,23 +268,33 @@ if DATA.source_visual_pool then
         if NativeUiJudge then NativeUiJudge.Reset() end
         if NativeUiMotion then NativeUiMotion.Reset() end
         if NativeUiMeter then NativeUiMeter.Reset() end
-        if NativeUiNumber then NativeUiNumber._dirty=10 end
+        if NativeUiNumber then
+            if NativeUiNumber.Reset then NativeUiNumber.Reset() else NativeUiNumber._dirty=10 end
+        end
         nativePrepareRuntimeData(DATA)
         initScale3Admission(DATA)
         initNoteAdmission(DATA)
         initNativeSourcePool(DATA)
-        if syncHitsoundVolume then syncHitsoundVolume(true) end
+        if syncHitsoundVolume then syncHitsoundVolume(true,true) end
     end
+elseif NativeUiNumber then
+    function OnRetry() NativeUiNumber.Reset() end
 end
-if DATA.scale3_recipes or DATA.hold_policy or DATA.hold_policies or NativeUiEvents or NativeUiJudge or #(DATA.hitsounds or {})>0 then
+if DATA.scale3_recipes or DATA.hold_policy or DATA.hold_policies or NativeUiEvents or NativeUiJudge or NativeUiNumber or hasConfiguredHitsounds() then
     function OnHit()
-        if syncHitsoundVolume then syncHitsoundVolume(false) end
+        if syncHitsoundVolume then syncHitsoundVolume(false,false) end
         if NATIVE_FRAME_DRIVER then NATIVE_FRAME_DRIVER.hits=NATIVE_FRAME_DRIVER.hits+1 end
-        if NativeUiNumber then NativeUiNumber._dirty=4 end
-        local event=Game:HitEvent()
+        if NativeUiNumber then
+            NativeUiNumber._dirty=2
+            if NativeUiNumber.items and #NativeUiNumber.items>0 and NativeUiNumber.Update then
+                NativeUiNumber.Update(nil,true)
+            end
+        end
+        if NativeUiMeter then NativeUiMeter._dirty=true end
+        local event=(NativeUiMusicbar and NativeUiMusicbar._hit_event) or Game:HitEvent()
         if NativeUiEvents then NativeUiEvents.Hit(event) end
         if NativeUiJudge then NativeUiJudge.Hit(event) end
-        if DATA.source_visual_pool then nativeSourcePoolHit()
+        if DATA.source_visual_pool then nativeSourcePoolHit(event)
         else
             if holdVisualHit then holdVisualHit() end
             if scale3VisualHit then scale3VisualHit() end
@@ -271,9 +303,9 @@ if DATA.scale3_recipes or DATA.hold_policy or DATA.hold_policies or NativeUiEven
 end
 local syncIdleDefaultCover,resetIdleCoverState
 do
-local idleCoverState={checked=false,targets=nil,track=nil,lastActive=nil,getHas=nil,getRatio=nil}
+local idleCoverState={checked=false,empty=false,targets=nil,track=nil,lastActive=nil,getHas=nil,getRatio=nil,missTick=0}
 function resetIdleCoverState()
-    idleCoverState={checked=false,hidden=false,targets=nil,track=nil,lastActive=nil,getHas=nil,getRatio=nil}
+    idleCoverState={checked=false,empty=false,hidden=false,targets=nil,track=nil,lastActive=nil,getHas=nil,getRatio=nil,missTick=0}
 end
 local function buildTrackPropGetter(track,prop,getter)
     local ok1,val1=pcall(function() return track[prop] end)
@@ -304,17 +336,23 @@ local function collectRenderComps(go,kinds,out)
     end
     visit(go.transform)
 end
-function syncIdleDefaultCover(force)
+function syncIdleDefaultCover(force,fc)
+    if not force and idleCoverState.empty then return end
     if not (CS and CS.UnityEngine and CS.UnityEngine.Object and CS.Malody and CS.Malody.Scene and CS.Malody.Scene.Play) then return end
     local U=CS.UnityEngine
     if not force and idleCoverState.checked then
-        local fc=U.Time and U.Time.frameCount
-        if fc~=nil and (fc%60)~=0 then return end
+        local frame=fc~=nil and fc or (U.Time and U.Time.frameCount)
+        if frame~=nil and idleCoverState.period==frame//60 then return end
+        idleCoverState.period=frame and frame//60
     end
     local W=CS.Malody.Scene.Play.Widget and CS.Malody.Scene.Play.Widget.WidgetKeyTrack3D
     if not (W and typeof(W)~=nil) then return end
     local track=idleCoverState.track
     if not track or (track.Equals and track:Equals(nil)) then
+        if not force then
+            idleCoverState.missTick=(idleCoverState.missTick or 0)+1
+            if idleCoverState.missTick>1 and (idleCoverState.missTick%60)~=0 then return end
+        end
         local ok,found=pcall(U.Object.FindObjectOfType,typeof(W))
         if not ok or not found then return end
         track=found;idleCoverState.track=track
@@ -336,7 +374,7 @@ function syncIdleDefaultCover(force)
     local coverActive=hasCover and ratio<0.999
     if idleCoverState.checked and idleCoverState.lastActive==coverActive then return end
     idleCoverState.lastActive=coverActive
-    if not idleCoverState.targets or #idleCoverState.targets==0 then
+    if not idleCoverState.targets then
         if xlua and xlua.load_assembly then pcall(xlua.load_assembly,'UnityEngine.UI') end
         local kinds={}
         if U.Renderer and typeof(U.Renderer)~=nil then kinds[#kinds+1]=U.Renderer end
@@ -376,8 +414,11 @@ function syncIdleDefaultCover(force)
         end
         idleCoverState.targets=list
     end
-    if #idleCoverState.targets==0 then return end
     idleCoverState.checked=true
+    if #idleCoverState.targets==0 then
+        idleCoverState.empty=true
+        return
+    end
     local show=coverActive
     for _,item in ipairs(idleCoverState.targets) do
         for _,entry in ipairs(item.comps) do
@@ -388,7 +429,6 @@ function syncIdleDefaultCover(force)
     end
 end
 end
-local syncHitsoundVolume,resetHitsoundState
 do
 local hitsoundState={reflReady=false,reflFailed=false,cfgTried=false,cfgProvider=nil,cfgBool=nil,cfgInt=nil,
     ks=nil,ksType=nil,ksZjt=nil,ksZea=nil,srsType=nil,srsYvm=nil,srmEhr=nil,cdmSetVol=nil,cdmVsk=nil,
@@ -646,17 +686,35 @@ local function muteInactiveSoundModules(activeSet)
         end
     end
 end
-function syncHitsoundVolume(force)
+local function syncTargetPool(target,srmEhr)
+    local pool=target.pool
+    if pool==nil and srmEhr then
+        local okPool,p=pcall(srmEhr.GetValue,srmEhr,target.mod)
+        if okPool and p and p.Count~=nil then
+            pool=p;target.pool=p
+        end
+    end
+    if pool then
+        local okC,c=pcall(function() return pool.Count end)
+        if okC and type(c)=='number' then return pool,c end
+        target.pool=nil
+    end
+    return nil,0
+end
+function syncHitsoundVolume(force,muteInactive)
     local rows=DATA.hitsounds
     if not (rows and #rows>0) then return end
     if not (CS and CS.UnityEngine and CS.UnityEngine.Object and CS.Malody) then return end
     if not ensureHitsoundReflection() then return end
+    local srmEhr=hitsoundState.srmEhr
     if not hitsoundState.targets then
         local list={};local activeSet={}
         for _,row in ipairs(rows) do
             local mod=findNativeModule(row.handle)
             if mod then
-                list[#list+1]={mod=mod,base=(row.volume or 100)/100,cloneCount=-1}
+                local item={mod=mod,base=(row.volume or 100)/100,cloneCount=-1,pool=nil}
+                syncTargetPool(item,srmEhr)
+                list[#list+1]=item
                 activeSet[mod]=true
                 if mod.GetInstanceID then
                     local okId,mid=pcall(mod.GetInstanceID,mod)
@@ -670,41 +728,34 @@ function syncHitsoundVolume(force)
             setupHitsoundConfigReader(list[1].mod.transform)
         end
         muteInactiveSoundModules(activeSet)
-    elseif force and hitsoundState.activeSet then
+    elseif force and muteInactive~=false and hitsoundState.activeSet then
         muteInactiveSoundModules(hitsoundState.activeSet)
     end
     if not hitsoundState.targets or #hitsoundState.targets==0 then return end
     if not force and hitsoundState.lastScale~=nil then
         hitsoundState.checkTick=(hitsoundState.checkTick or 0)-1
         if hitsoundState.checkTick>0 then
-            local srmEhr=hitsoundState.srmEhr
             if srmEhr then
-                local getVal=srmEhr.GetValue
                 for _,target in ipairs(hitsoundState.targets) do
-                    local okPool,pool=pcall(getVal,srmEhr,target.mod)
-                    if okPool and pool and pool.Count and pool.Count~=target.cloneCount then
+                    local pool,count=syncTargetPool(target,srmEhr)
+                    if pool and count~=target.cloneCount then
                         local vol=hitsoundState.lastScale*target.base
                         applyCdmVolume(target.mod,vol)
-                        for i=0,pool.Count-1 do applyCdmVolume(pool[i],vol) end
-                        target.cloneCount=pool.Count
+                        for i=0,count-1 do applyCdmVolume(pool[i],vol) end
+                        target.cloneCount=count
                     end
                 end
             end
             return
         end
     end
-    hitsoundState.checkTick=10
+    hitsoundState.checkTick=(CS.UnityEngine.Time~=nil) and 60 or 10
     local scale=readHitsoundScale()
     if type(scale)~='number' then return end
     local scaleChanged=hitsoundState.lastScale==nil or math.abs(scale-hitsoundState.lastScale)>1e-4
-    local srmEhr=hitsoundState.srmEhr
     for _,target in ipairs(hitsoundState.targets) do
         local vol=scale*target.base
-        local pool,count=nil,0
-        if srmEhr then
-            local okPool,p=pcall(srmEhr.GetValue,srmEhr,target.mod)
-            if okPool and p and p.Count then pool=p;count=p.Count end
-        end
+        local pool,count=syncTargetPool(target,srmEhr)
         if scaleChanged or count~=target.cloneCount then
             applyCdmVolume(target.mod,vol)
             if pool then
@@ -717,21 +768,42 @@ function syncHitsoundVolume(force)
 end
 end
 local hitsoundWasPlaying
+local hitsoundNextPollTime,hitsoundPollPeriod,hitsoundFallbackPeriod
 local function updateAppearance()
-    syncIdleDefaultCover(false)
-    if #(DATA.hitsounds or {})>0 then
-        local playingNow=liveChartPlaying()
+    local U=CS and CS.UnityEngine
+    local T=U and U.Time
+    local fc=T and T.frameCount
+    NATIVE_LAST_FRAME_COUNT=fc
+    syncIdleDefaultCover(false,fc)
+    local hasHitsounds=DATA.hitsounds and #DATA.hitsounds>0
+    local playingNow,playingRead=nil,false
+    if hasHitsounds then
+        playingNow=liveChartPlaying();playingRead=true
         local resumed=(playingNow==true and hitsoundWasPlaying==false)
         if playingNow~=nil then hitsoundWasPlaying=playingNow end
-        local U=CS and CS.UnityEngine
-        local fc=U and U.Time and U.Time.frameCount
-        if resumed then syncHitsoundVolume(true)
-        elseif fc==nil then syncHitsoundVolume(false)
-        elseif (fc%15)==0 then syncHitsoundVolume(true) end
+        if resumed then
+            syncHitsoundVolume(true,true)
+            local nowT=T and (T.realtimeSinceStartupAsDouble or T.unscaledTime) or 0
+            hitsoundNextPollTime=nowT+1.0
+        elseif fc==nil then
+            syncHitsoundVolume(false,false)
+        elseif hitsoundPollPeriod~=fc//16 then
+            hitsoundPollPeriod=fc//16
+            local now=T and (T.realtimeSinceStartupAsDouble or T.unscaledTime)
+            if now then
+                if not hitsoundNextPollTime or now>=hitsoundNextPollTime then
+                    hitsoundNextPollTime=now+1.0
+                    syncHitsoundVolume(true,false)
+                end
+            elseif hitsoundFallbackPeriod~=fc//120 then
+                hitsoundFallbackPeriod=fc//120
+                syncHitsoundVolume(true,false)
+            end
+        end
     end
     if DATA.admission_policy then
-        if beginNativeFrame then beginNativeFrame() end
-        if updateNativeSourcePool then updateNativeSourcePool() end
+        if beginNativeFrame then beginNativeFrame(fc) end
+        if updateNativeSourcePool then updateNativeSourcePool(fc) end
         if NativeSourceBars then NativeSourceBars.Update(nativeSourceVisualContext(),DATA.source_bar,DATA.suppress_native_bar) end
         updateNoteAdmission()
         if updateScale3SourceWindow then updateScale3SourceWindow() end
@@ -740,49 +812,58 @@ local function updateAppearance()
     end
     if NativeUiMotion and not NativeUiMotion._all_done then
         if NativeUiMotion._actions_done then
-            if NativeUiMotion.SyncSkews then NativeUiMotion.SyncSkews() end
+            if NativeUiMotion.SyncSkews then NativeUiMotion.SyncSkews(fc) end
         else
             local pStarted=NativeUiMotion._prelude and NativeUiMotion._prelude.started==true
             local needSys=(not pStarted) or NativeUiMotion._has_any_sys==true
             local sysTime=needSys and Game.SystemTime and Game:SystemTime() or nil
             local loaded=pStarted and true or liveSceneLoaded()
-            NativeUiMotion.Update(Game:Time(),sysTime,liveChartPlaying(),loaded)
+            if not playingRead then playingNow=liveChartPlaying();playingRead=true end
+            NativeUiMotion.Update(Game:Time(),sysTime,playingNow,loaded)
         end
     end
-    if NativeUiFrames then NativeUiFrames.Update() end
-    if NativeUiEvents then NativeUiEvents.Update() end
-    if NativeUiJudge then NativeUiJudge.Update() end
-    if NativeUiNumber then NativeUiNumber.Update() end
-    if NativeUiText then NativeUiText.Update() end
-    if NativeUiMeter then NativeUiMeter.Update() end
-    if NativeUiStrip then NativeUiStrip.Update() end
-    if NativeUiProjection then NativeUiProjection.Update() end
-    if NativeSourcePlaneUI then NativeSourcePlaneUI.Update(nativeSourceVisualContext()) end
+    if NativeUiFrames and #NativeUiFrames.items>0 then NativeUiFrames.Update(fc) end
+    if NativeUiEvents and not NativeUiEvents._idle then
+        NativeUiEvents.Update(fc,nil,NATIVE_SOURCE_POOL and NATIVE_SOURCE_POOL.judge_time or nil)
+    end
+    if NativeUiJudge and #NativeUiJudge.items>0 then NativeUiJudge.Update() end
+    if NativeUiNumber and #NativeUiNumber.items>0 then NativeUiNumber.Update(fc) end
+    if NativeUiText and #NativeUiText.items>0 then NativeUiText._fc=fc;NativeUiText.Update() end
+    if NativeUiMeter and #NativeUiMeter.items>0 then NativeUiMeter.Update(fc) end
+    if NativeUiStrip and #NativeUiStrip.items>0 then NativeUiStrip.Update(fc) end
+    if NativeUiProjection and #NativeUiProjection.items>0 then NativeUiProjection.Update(fc) end
+    if NativeSourcePlaneUI and NativeSourcePlaneUI.items and #NativeSourcePlaneUI.items>0 then NativeSourcePlaneUI.Update(nativeSourceVisualContext()) end
 end
 if DATA.native_frame_driver then
     function OnVarChange() updateAppearance() end
-elseif DATA.admission_policy or DATA.scale3_recipes or #(DATA.entries or {})>0 or #(DATA.hitsounds or {})>0 then
+elseif DATA.admission_policy or DATA.scale3_recipes or #(DATA.entries or {})>0 or hasConfiguredHitsounds() then
     -- Hold-policy-only adapters are event driven through OnHit/OnInput. Do
     -- not expose an otherwise empty per-frame callback for those skins; the
     -- original Key runtime remains the sole owner of note movement.
     function Update() updateAppearance() end
 end
 function Init()
+    if xlua and xlua.load_assembly then pcall(xlua.load_assembly,'UnityEngine.UIModule') end
     active={}
+    inputActive={}
     resetIdleCoverState()
     resetHitsoundState()
-    hitsoundWasPlaying=nil
+    hitsoundWasPlaying=nil;hitsoundNextPollTime=nil
+    hitsoundPollPeriod=nil;hitsoundFallbackPeriod=nil
     nativeChartPlayer=nil;nativeIsPlayingGetter=nil
     nativeScriptRuntime=nil;nativePhaseGetter=nil;nativeSceneLoadedOnce=false
     nativePrepareRuntimeData(DATA)
     if NativeSourceBars then NativeSourceBars.Reset() end
     if NativeUiMotion then if NativeUiMotion.Clear then NativeUiMotion.Clear() else NativeUiMotion.items={};NativeUiMotion._all_done=false end end
-    if NativeUiFrames then NativeUiFrames.items={};NativeUiFrames.last_frame=nil end
-    if NativeUiEvents then NativeUiEvents.items={};NativeUiEvents.by_lane={};NativeUiEvents.pressed={};NativeUiEvents.last_frame=nil end
-    if NativeUiNumber then NativeUiNumber.items={};NativeUiNumber.by_handle={};NativeUiNumber._dirty=10 end
+    if NativeUiFrames then NativeUiFrames.items={};NativeUiFrames.last_frame=nil;NativeUiFrames._last_rt=nil;NativeUiFrames._last_fc=nil end
+    if NativeUiEvents then NativeUiEvents.items={};NativeUiEvents._dynamic_items=nil;NativeUiEvents._hit_items=nil;NativeUiEvents.by_lane={};NativeUiEvents.pressed={};NativeUiEvents.last_frame=nil;NativeUiEvents._idle=false end
+    if NativeUiNumber then
+        NativeUiNumber.items={};NativeUiNumber.by_handle={};NativeUiNumber._dirty=10
+        NativeUiNumber._period=nil;NativeUiNumber._animating=false
+    end
     if NativeUiJudge then NativeUiJudge.items={} end
-    if NativeUiText then NativeUiText.items={} end
-    if NativeUiMeter then NativeUiMeter.items={} end
+    if NativeUiText then NativeUiText.items={};NativeUiText._all_settled=false end
+    if NativeUiMeter then NativeUiMeter.items={};NativeUiMeter._dirty=true end
     if NativeUiStrip then NativeUiStrip.items={} end
     if NativeUiProjection then NativeUiProjection.items={} end
     if NativeSourcePlaneUI then NativeSourcePlaneUI.Clear() end
@@ -802,10 +883,14 @@ function Init()
         end
     end
     local aspect=liveScreenAspect()
+    local sortingPending={}
+    local dynCanvasPending={}
     for _,entry in ipairs(DATA.entries) do
         local module=findNativeModule(entry.handle)
         if module then
-            active[#active+1]={entry=entry,module=module}
+            local row={entry=entry,module=module}
+            active[#active+1]=row
+            if entry.input_lane then inputActive[#inputActive+1]=row end
             if entry.source_size and aspect then
                 local ss=entry.source_size
                 local w=ss.w_pct*aspect+ss.w_px
@@ -852,7 +937,7 @@ function Init()
                     elseif motion.method=='DoHeight' then module.Height=value[1]
                     elseif motion.method=='DoScaleX' then module.ScaleX=value[1]
                     elseif motion.method=='DoScaleY' then module.ScaleY=value[1]
-                    elseif motion.method=='DoAlpha' then module.Alpha=value[1]
+                    elseif motion.method=='DoAlpha' then module.Alpha=math.floor(value[1])
                     elseif motion.method=='DoRotate' then module.Rotate=value[1] end
                 else
                 local first={start=motion.start,finish=motion.finish,from=mfrom[1],to=mto[1],
@@ -874,33 +959,206 @@ function Init()
             end
             end
             if entry.source_sorting then
-                if xlua and xlua.load_assembly then pcall(xlua.load_assembly,'UnityEngine.UIModule') end
-                local U=CS.UnityEngine
-                local go=module.transform and module.transform.gameObject or module.gameObject
-                if go then
-                    local canvas=go:GetComponent(typeof(U.Canvas)) or go:AddComponent(typeof(U.Canvas))
-                    canvas.overrideSorting=true
-                    canvas.sortingLayerName=entry.source_sorting.layer
-                    canvas.sortingOrder=entry.source_sorting.order
+                sortingPending[#sortingPending+1]={module=module,sorting=entry.source_sorting,seq=#sortingPending+1}
+            elseif not entry.source_plane_ui then
+                if entry.source_events and not entry.source_events.static_effect then
+                    local go=(module.transform and module.transform.gameObject)
+                        or (entry.frame_state and entry.frame_state.image and entry.frame_state.image.gameObject)
+                    if go then dynCanvasPending[#dynCanvasPending+1]={module=module,canvas_go=go} end
+                elseif (entry.source_number or entry.source_judge_counter_number) and entry.number_state then
+                    local go=entry.number_state.number and entry.number_state.number.gameObject
+                    if go then dynCanvasPending[#dynCanvasPending+1]={module=module,canvas_go=go} end
                 end
             end
             if entry.source_plane_ui and NativeSourcePlaneUI then NativeSourcePlaneUI.Bind(module,entry) end
         end
+    end
+    local function outerUiTransform(tr)
+        local cur=tr
+        while cur and cur.parent do
+            local pn=cur.parent.name
+            if pn=='legacy-ui-projection' or pn=='legacy-ui-projection-basis'
+                    or pn=='source_skew_origin' or pn=='source_skew_scale'
+                    or pn=='source_skew_basis' or pn=='source_skew_content' then
+                cur=cur.parent
+            else
+                break
+            end
+        end
+        return cur
+    end
+    if #sortingPending>0 then
+        if xlua and xlua.load_assembly then pcall(xlua.load_assembly,'UnityEngine.UIModule') end
+        local U=CS.UnityEngine
+        local function attachPerObjectCanvas(item)
+            local go=item.module.transform and item.module.transform.gameObject or item.module.gameObject
+            if go then
+                local canvas=go:GetComponent(typeof(U.Canvas)) or go:AddComponent(typeof(U.Canvas))
+                canvas.overrideSorting=true
+                canvas.sortingLayerName=item.sorting.layer
+                canvas.sortingOrder=item.sorting.order
+            end
+        end
+        local canGroup=U and U.GameObject and U.RectTransform and U.Canvas and typeof and typeof(U.Canvas)~=nil and U.Vector2 and U.Vector3 and U.Quaternion
+        if not canGroup or #sortingPending==1 then
+            for _,item in ipairs(sortingPending) do attachPerObjectCanvas(item) end
+        else
+            local groups={};local groupOrder={}
+            for _,item in ipairs(sortingPending) do
+                local tr=item.module.transform
+                local top=tr and outerUiTransform(tr)
+                local parent=top and top.parent
+                local pRect=parent and parent.pivot~=nil and parent.SetParent~=nil
+                if top and parent and pRect then
+                    local byLayer=groups[parent]
+                    if not byLayer then byLayer={};groups[parent]=byLayer end
+                    local bucket=byLayer[item.sorting.layer]
+                    if not bucket then
+                        bucket={parent=parent,layer=item.sorting.layer,items={}}
+                        byLayer[item.sorting.layer]=bucket
+                        groupOrder[#groupOrder+1]=bucket
+                    end
+                    bucket.items[#bucket.items+1]={item=item,top=top}
+                else
+                    attachPerObjectCanvas(item)
+                end
+            end
+            for _,bucket in ipairs(groupOrder) do
+                local list=bucket.items
+                if #list==1 then
+                    attachPerObjectCanvas(list[1].item)
+                else
+                    table.sort(list,function(a,b)
+                        local oa,ob=a.item.sorting.order,b.item.sorting.order
+                        if oa~=ob then return oa<ob end
+                        return a.item.seq<b.item.seq
+                    end)
+                    local okGroup=pcall(function()
+                        local parent=bucket.parent
+                        local host=U.GameObject('legacy-source-sorting-'..tostring(bucket.layer),typeof(U.RectTransform))
+                        host.layer=parent.gameObject.layer
+                        local rt=host.transform
+                        rt:SetParent(parent,false)
+                        rt.anchorMin=U.Vector2(0,0);rt.anchorMax=U.Vector2(1,1)
+                        rt.pivot=parent.pivot
+                        rt.offsetMin=U.Vector2(0,0);rt.offsetMax=U.Vector2(0,0)
+                        rt.localRotation=U.Quaternion.identity
+                        rt.localScale=U.Vector3(1,1,1)
+                        local canvas=host:AddComponent(typeof(U.Canvas))
+                        canvas.overrideSorting=true
+                        canvas.sortingLayerName=bucket.layer
+                        canvas.sortingOrder=list[1].item.sorting.order
+                        for idx,entryRow in ipairs(list) do
+                            entryRow.top:SetParent(rt,false)
+                            if entryRow.top.SetSiblingIndex then entryRow.top:SetSiblingIndex(idx-1) end
+                        end
+                    end)
+                    if not okGroup then
+                        for _,entryRow in ipairs(list) do attachPerObjectCanvas(entryRow.item) end
+                    end
+                end
+            end
+        end
+    end
+    -- Merge visually contiguous dynamic UI siblings (e.g. key-1..4, press-1..4,
+    -- judge-1..4, hit-fast/slow, score-combo/acc/score) into shared nested
+    -- Canvases. Keeps them isolated from static NativeUiText glyphs while
+    -- eliminating redundant per-item Canvas draw-call breaks and preserving
+    -- exact z-order.
+    if #dynCanvasPending>=2 then
+        pcall(function()
+            local U=CS and CS.UnityEngine
+            if not (U and U.GameObject and U.RectTransform and U.Canvas and U.Object and U.Object.Destroy
+                    and typeof and typeof(U.Canvas)~=nil and U.Vector2 and U.Vector3 and U.Quaternion) then
+                return
+            end
+            local canvasType=typeof(U.Canvas)
+            local byParent={};local parentOrder={}
+            for _,item in ipairs(dynCanvasPending) do
+                local tr=item.module.transform
+                local top=tr and outerUiTransform(tr)
+                local parent=top and top.parent
+                local cgo=item.canvas_go
+                local innerCanvas=cgo and cgo.GetComponent and cgo:GetComponent(canvasType)
+                if top and parent and parent.pivot~=nil and parent.SetParent~=nil
+                        and top.GetSiblingIndex and innerCanvas and innerCanvas.overrideSorting==false then
+                    local bucket=byParent[parent]
+                    if not bucket then
+                        bucket={parent=parent,items={}}
+                        byParent[parent]=bucket
+                        parentOrder[#parentOrder+1]=bucket
+                    end
+                    bucket.items[#bucket.items+1]={top=top,canvas=innerCanvas,sib=top:GetSiblingIndex()}
+                end
+            end
+            local function visuallyContiguous(parent,prevSib,curSib)
+                if curSib==prevSib+1 then return true end
+                if not (parent.GetChild and curSib>prevSib+1) then return false end
+                for si=prevSib+1,curSib-1 do
+                    local ch=parent:GetChild(si)
+                    if ch and ch.gameObject and ch.gameObject.activeSelf~=false then
+                        return false
+                    end
+                end
+                return true
+            end
+            for _,bucket in ipairs(parentOrder) do
+                local list=bucket.items
+                if #list>=2 then
+                    table.sort(list,function(a,b) return a.sib<b.sib end)
+                    local runs={};local run={list[1]}
+                    for i=2,#list do
+                        if visuallyContiguous(bucket.parent,list[i-1].sib,list[i].sib) then
+                            run[#run+1]=list[i]
+                        else
+                            if #run>=2 then runs[#runs+1]=run end
+                            run={list[i]}
+                        end
+                    end
+                    if #run>=2 then runs[#runs+1]=run end
+                    for _,grp in ipairs(runs) do
+                        local parent=bucket.parent
+                        local firstSib=grp[1].top:GetSiblingIndex()
+                        local host=U.GameObject('legacy-dynamic-canvas',typeof(U.RectTransform))
+                        host.layer=parent.gameObject.layer
+                        local rt=host.transform
+                        rt:SetParent(parent,false)
+                        if rt.SetSiblingIndex then rt:SetSiblingIndex(firstSib) end
+                        rt.anchorMin=U.Vector2(0,0);rt.anchorMax=U.Vector2(1,1)
+                        rt.pivot=parent.pivot
+                        rt.offsetMin=U.Vector2(0,0);rt.offsetMax=U.Vector2(0,0)
+                        rt.localRotation=U.Quaternion.identity
+                        rt.localScale=U.Vector3(1,1,1)
+                        local canvas=host:AddComponent(canvasType)
+                        canvas.overrideSorting=false
+                        for idx,entryRow in ipairs(grp) do
+                            entryRow.top:SetParent(rt,false)
+                            if entryRow.top.SetSiblingIndex then entryRow.top:SetSiblingIndex(idx-1) end
+                            U.Object.Destroy(entryRow.canvas)
+                        end
+                    end
+                end
+            end
+        end)
     end
 end
 function OnInput()
     if NATIVE_FRAME_DRIVER then NATIVE_FRAME_DRIVER.inputs=NATIVE_FRAME_DRIVER.inputs+1 end
     local input=Game:InputEvent()
     local lane,kind=input:HitX(),input:Type()
-    if NativeUiEvents then NativeUiEvents.Input(lane,kind,input:Time()) end
-    if nativeSourcePoolInput then nativeSourcePoolInput(lane,kind,input:Time()) end
+    local time=(NativeUiEvents or nativeSourcePoolInput) and input:Time() or nil
+    if NativeUiEvents then NativeUiEvents.Input(lane,kind,time) end
+    if nativeSourcePoolInput then nativeSourcePoolInput(lane,kind,time) end
     if holdVisualInput then holdVisualInput(lane,kind) end
-    for _,item in ipairs(active) do
-        local entry=item.entry
-        if entry.input_lane==lane and (kind==1 or kind==3) then
-            local pressed=kind==1
-            item.module.Alpha=(pressed==entry.pressed) and entry.alpha or 0
-            if pressed and entry.pressed and entry.frames then item.module:Play() end
+    if kind==1 or kind==3 then
+        local pressed=kind==1
+        for i=1,#inputActive do
+            local item=inputActive[i]
+            local entry=item.entry
+            if entry.input_lane==lane then
+                item.module.Alpha=(pressed==entry.pressed) and entry.alpha or 0
+                if pressed and entry.pressed and entry.frames then item.module:Play() end
+            end
         end
     end
 end

@@ -7,12 +7,12 @@ Gameplay chart parsing, input, judgement, score and Replay are not replaced.
 from __future__ import annotations
 
 import hashlib
-import io
 import math
 import re
 
 from PIL import Image
 
+from .assets import png_bytes
 from .mui import native_integer
 from .native_numeric import float32
 
@@ -47,7 +47,7 @@ def widget_texture(assets, name):
         if rotated:image=image.transpose(Image.Transpose.ROTATE_90)
         if max(image.size)>16384:raise ValueError('Musicbar source atlas exceeds texture bound')
         left,top=(y,atlas_width-x-h) if rotated else (x,y)
-        stream=io.BytesIO();image.save(stream,format='PNG');blob=stream.getvalue()
+        blob=png_bytes(image)
         digest=hashlib.sha256(blob).hexdigest();filename=digest[:24]+'.png'
         target=assets.output/filename
         if not target.exists():target.write_bytes(blob)

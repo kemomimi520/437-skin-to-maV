@@ -33,6 +33,7 @@ local function sourceGroupMove(state,group)
 end
 function NativeSourceGroups.Update(state,current)
     state.current=current
+    if not state.has_groups then return end
     for _,bucket in pairs(state.groups) do
         for _,group in pairs(bucket) do sourceGroupMove(state,group) end
     end
@@ -52,7 +53,7 @@ local function sourceGroup(state,unit,travel)
     rect.sizeDelta=U.Vector2(0,0);rect.anchoredPosition=U.Vector2(0,0)
     rect.localScale=U.Vector3(1,1,1)
     group={rect=rect,unit=unit,travel=travel,factor=travel/state.distance*unit,y=0}
-    bucket[travel]=group;sourceGroupMove(state,group)
+    bucket[travel]=group;state.has_groups=true;sourceGroupMove(state,group)
     return group
 end
 function NativeSourceGroups.Bind(state,row,n,current,recipes)

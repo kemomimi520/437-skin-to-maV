@@ -247,11 +247,11 @@ function NativeUiProjection.Bind(module,projection,sourcePosition,anchor,options
     return item
 end
 
-function NativeUiProjection.Update()
+function NativeUiProjection.Update(fc)
     local items=NativeUiProjection.items
     if #items==0 then return end
     local U=CS.UnityEngine
-    local time=U.Time;local fc=time and time.frameCount
+    if fc==nil then local time=U.Time;fc=time and time.frameCount end
     if fc~=nil and NativeUiProjection._last_fc~=nil then
         if fc~=NativeUiProjection._last_fc then
             NativeUiProjection._real_fc=true
@@ -261,17 +261,11 @@ function NativeUiProjection.Update()
     end
     if fc~=nil and NativeUiProjection._last_fc~=nil and fc~=NativeUiProjection._last_fc
             and not NativeUiProjection._dirty
-            and (NativeUiProjection._stable or 0)>10 and (fc%180)~=0 then
+            and (NativeUiProjection._stable or 0)>10 and fc//180==NativeUiProjection._last_fc//180 then
         NativeUiProjection._last_fc=fc
         return
     end
     local sw,sh=liveScreenDimensions(U,items[1] and items[1].camera)
-    if fc~=nil and NativeUiProjection._last_fc~=nil and fc~=NativeUiProjection._last_fc
-            and not NativeUiProjection._dirty and sw==NativeUiProjection._sw and sh==NativeUiProjection._sh
-            and (NativeUiProjection._stable or 0)>10 and (fc%180)~=0 then
-        NativeUiProjection._last_fc=fc
-        return
-    end
     local frameCache=NativeUiProjection._frameCache
     if not frameCache then
         frameCache={by_parent={}};NativeUiProjection._frameCache=frameCache

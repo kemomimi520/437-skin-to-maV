@@ -26,8 +26,15 @@ function Init()
 end
 local musicbarOriginalHit=OnHit
 function OnHit(...)
-    NativeUiMusicbar.Hit(Game:HitEvent(),nativeSourceVisualContext())
-    if musicbarOriginalHit then return musicbarOriginalHit(...) end
+    local event=Game:HitEvent()
+    NativeUiMusicbar.Hit(event,nativeSourceVisualContext())
+    if musicbarOriginalHit then
+        NativeUiMusicbar._hit_event=event
+        local ok,r1,r2=pcall(musicbarOriginalHit,...)
+        NativeUiMusicbar._hit_event=nil
+        if not ok then error(r1,0) end
+        return r1,r2
+    end
 end
 local musicbarOriginalRetry=OnRetry
 function OnRetry(...)
@@ -38,5 +45,5 @@ local musicbarOriginalAppearance=OnVarChange
 function OnVarChange(...)
     if musicbarOriginalAppearance then musicbarOriginalAppearance(...) end
     local pool=nativeSourceVisualContext()
-    if pool then NativeUiMusicbar.Update(pool) end
+    if pool then NativeUiMusicbar.Update(pool,NATIVE_LAST_FRAME_COUNT) end
 end

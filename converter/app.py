@@ -7,9 +7,10 @@ from pathlib import Path
 import sys
 import time
 
-from .msz import convert_input
+from . import __version__
+from .msz import batch_conflicts, convert_input
 
-APP_VERSION = '0.3.0-dev8'
+APP_VERSION = __version__
 APP_TITLE = f'437-skin-to-maV ({APP_VERSION}) · Malody 4.3.7 -> Malody V 原生 Key 转换器'
 
 
@@ -59,13 +60,20 @@ def split_dropped_paths(raw: str) -> list[Path]:
     tokens: list[str] = []
     buf: list[str] = []
     quote: str | None = None
-    for ch in text:
+    pos = 0
+    while pos < len(text):
+        ch = text[pos]
+        pos += 1
         if quote:
-            if ch == quote:
+            if quote == "'" and ch == "'" and text[pos:pos+1] == "'":
+                # PowerShell escapes an apostrophe in a literal with two quotes.
+                buf.append("'")
+                pos += 1
+            elif ch == quote:
                 quote = None
             else:
                 buf.append(ch)
-        elif ch in ('"', "'"):
+        elif ch == '"' or (ch == "'" and not buf):
             quote = ch
         elif ch.isspace():
             if buf:
@@ -90,6 +98,7 @@ def _format_size(path: Path) -> str:
 
 def run_batch(paths: list[Path]) -> int:
     total = len(paths)
+    conflicts = batch_conflicts(paths)
     ok_count = 0
     fail_count = 0
     t_all = time.perf_counter()
@@ -124,6 +133,8 @@ def run_batch(paths: list[Path]) -> int:
                 print(f'  {msg}', flush=True)
 
         try:
+            if idx - 1 in conflicts:
+                raise ValueError(f'多个输入会写入同一 MSP，已跳过冲突项：{conflicts[idx - 1]}')
             result = convert_input(src, progress=on_progress)
             clear_inline()
             outputs = list(result) if isinstance(result, (list, tuple)) else [result]

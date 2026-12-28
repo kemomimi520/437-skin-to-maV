@@ -7,6 +7,7 @@ do
 local cachedFrameAspect
 function NativeUiMotion.Clear()
     NativeUiMotion.items={}
+    NativeUiMotion._skew_items={}
     NativeUiMotion._prelude={}
     NativeUiMotion._all_done=false
     NativeUiMotion._actions_done=false
@@ -64,7 +65,13 @@ local function preludeEffectiveTime(time,sys_time,playing,loaded)
     end
     return math.modf(mapped),nil
 end
-local function float(v)local n=string.unpack('f',string.pack('f',v));return n end
+local function float(v)
+    if v==0 or v~=v then return v end
+    local a=v<0 and -v or v
+    if a<1e-37 or a>1e35 then local n=string.unpack('f',string.pack('f',v));return n end
+    local p=v*536870913.0
+    return p-(p-v)
+end
 local function active(a,t,state)
     if t<a.start then return false,state end
     if t<=a.finish then return true,1 end
@@ -79,29 +86,30 @@ local function active(a,t,state)
     if not live and (state==-1 or state==1) then return true,0 end
     return live,live and 1 or 0
 end
+local function cubic(t,a,b,c)
+    return ((a*t+b)*t+c)*t
+end
 local function bezier(a,p)
     if not a.custom then return p end
     p=float(p)
     local b=a.custom;local cx,cy=3*b.p1,3*b.p2
     local bx,by=3*(b.p3-b.p1)-cx,3*(b.p4-b.p2)-cy
     local ax,ay=1-cx-bx,1-cy-by
-    local function x(t)return ((ax*t+bx)*t+cx)*t end
-    local function y(t)return ((ay*t+by)*t+cy)*t end
     local epsilon=float(1/(a.finish-a.start));local guess=p
     for _=1,8 do
-        local d=x(guess)-p;if math.abs(d)<epsilon then return float(y(guess)) end
+        local d=cubic(guess,ax,bx,cx)-p;if math.abs(d)<epsilon then return float(cubic(guess,ay,by,cy)) end
         local slope=(3*ax*guess+2*bx)*guess+cx
         if math.abs(slope)<1e-6 then break end
         guess=guess-d/slope
     end
     local low,high=0,1;guess=p
-    if guess<low then return float(y(low)) elseif guess>high then return float(y(high)) end
+    if guess<low then return float(cubic(low,ay,by,cy)) elseif guess>high then return float(cubic(high,ay,by,cy)) end
     for _=1,100 do
-        local v=x(guess);if math.abs(v-p)<epsilon then break end
+        local v=cubic(guess,ax,bx,cx);if math.abs(v-p)<epsilon then break end
         if p>v then low=guess else high=guess end
         local nextGuess=(high-low)*.5+low;if nextGuess==guess then break end;guess=nextGuess
     end
-    return float(y(guess))
+    return float(cubic(guess,ay,by,cy))
 end
 local function percent(a,t)
     if a.instant then return 1 end
@@ -195,13 +203,21 @@ local function syncSkew(item)
         outer:SetSiblingIndex(sibling)
         local scale=makeRect('source_skew_scale',outer,zero2,zero2,zero2,zero2)
         local turn=makeRect('source_skew_basis',scale,zero2,zero2,zero2,zero2)
-        local content=makeRect('source_skew_content',turn,zero2,zero2,parent.pivot,parent.rect.size)
+        local psize=parent.rect.size
+        local content=makeRect('source_skew_content',turn,zero2,zero2,parent.pivot,psize)
         rect:SetParent(content,false)
         rect.anchorMin=saved.anchorMin;rect.anchorMax=saved.anchorMax;rect.pivot=saved.pivot
         rect.sizeDelta=saved.size;rect.anchoredPosition3D=saved.position
         rect.localRotation=saved.rotation;rect.localScale=saved.scale
-        state={outer=outer,scale=scale,turn=turn,content=content}
+        state={outer=outer,scale=scale,turn=turn,content=content,parent=parent,
+            parent_size_zero=(psize.x==0 or psize.y==0)}
         item.skew_wrap=state
+    elseif state.parent_size_zero and state.parent then
+        local psize=state.parent.rect.size
+        if psize.x~=0 and psize.y~=0 then
+            state.content.sizeDelta=psize
+            state.parent_size_zero=false
+        end
     end
     local lp=rect.localPosition
     local rr=rect.rect
@@ -250,21 +266,21 @@ end
 local function setModRot(item,m,v)
     if item._crot==nil or math.abs(v-item._crot)>1e-5 then m.Rotate=v;item._crot=v;item._skew_dirty=true;item.geom_ver=(item.geom_ver or 0)+1 end
 end
+local function mix(a,p,i)
+    local from=resolve_endpoint(a.from,a.from_pct,a.from_px,i)
+    local to=resolve_endpoint(a.to,a.to_pct,a.to_px,i)
+    return from+(to-from)*p
+end
 local function apply(item,a,p)
     local m=item.module
-    local function mix(i)
-        local from=resolve_endpoint(a.from,a.from_pct,a.from_px,i)
-        local to=resolve_endpoint(a.to,a.to_pct,a.to_px,i)
-        return from+(to-from)*p
-    end
     local method=a.method
-    if method=='DoMove' then setModX(item,m,mix(1));setModY(item,m,mix(2))
-    elseif method=='DoMoveX' then setModX(item,m,mix(1))
-    elseif method=='DoMoveY' then setModY(item,m,mix(1))
-    elseif method=='DoResize' then setModW(item,m,mix(1));setModH(item,m,mix(2))
-    elseif method=='DoWidth' then setModW(item,m,mix(1))
-    elseif method=='DoHeight' then setModH(item,m,mix(1))
-    elseif method=='DoRotate' then setModRot(item,m,mix(1))
+    if method=='DoMove' then setModX(item,m,mix(a,p,1));setModY(item,m,mix(a,p,2))
+    elseif method=='DoMoveX' then setModX(item,m,mix(a,p,1))
+    elseif method=='DoMoveY' then setModY(item,m,mix(a,p,1))
+    elseif method=='DoResize' then setModW(item,m,mix(a,p,1));setModH(item,m,mix(a,p,2))
+    elseif method=='DoWidth' then setModW(item,m,mix(a,p,1))
+    elseif method=='DoHeight' then setModH(item,m,mix(a,p,1))
+    elseif method=='DoRotate' then setModRot(item,m,mix(a,p,1))
     elseif method=='DoAlpha' then
         -- Cocos stores a byte, including truncation at intermediate values.
         local from=math.min(255,math.max(0,math.floor(float(a.from[1]*float(2.55)))))
@@ -291,10 +307,19 @@ local function apply(item,a,p)
                 if graphic.enabled~=vis then graphic.enabled=vis end
             end
             local bc=item.base_colors[idx]
-            if not pma and bc and CS and CS.UnityEngine and CS.UnityEngine.Color then
-                graphic.color=CS.UnityEngine.Color(bc[1],bc[2],bc[3],af)
-            elseif pma and CS and CS.UnityEngine and CS.UnityEngine.Color then
-                graphic.color=CS.UnityEngine.Color(r,g,b,af)
+            if bc and CS and CS.UnityEngine and CS.UnityEngine.Color then
+                -- Graphic.color copies a Unity value type. Keep one staging
+                -- color per Graphic, separate from the original tint and
+                -- other children, even when several lights share an action.
+                local color=bc.draw
+                if not color then
+                    color=CS.UnityEngine.Color(r or bc[1],g or bc[2],b or bc[3],af)
+                    bc.draw=color
+                else
+                    if pma then color.r=r;color.g=g;color.b=b end
+                    color.a=af
+                end
+                graphic.color=color
             else
                 local color=graphic.color
                 if pma then color.r=r;color.g=g;color.b=b end
@@ -302,20 +327,23 @@ local function apply(item,a,p)
             end
         end
     elseif method=='DoScale' then
-        setModW(item,m,item.base.Width*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'width') or 1))
-        setModH(item,m,item.base.Height*mix(2)*(item.frames and NativeUiFrames.Ratio(item.frames,'height') or 1))
-    elseif method=='DoScaleX' then setModW(item,m,item.base.Width*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'width') or 1))
-    elseif method=='DoScaleY' then setModH(item,m,item.base.Height*mix(1)*(item.frames and NativeUiFrames.Ratio(item.frames,'height') or 1))
+        setModW(item,m,item.base.Width*mix(a,p,1)*(item.frames and NativeUiFrames.Ratio(item.frames,'width') or 1))
+        setModH(item,m,item.base.Height*mix(a,p,2)*(item.frames and NativeUiFrames.Ratio(item.frames,'height') or 1))
+    elseif method=='DoScaleX' then setModW(item,m,item.base.Width*mix(a,p,1)*(item.frames and NativeUiFrames.Ratio(item.frames,'width') or 1))
+    elseif method=='DoScaleY' then setModH(item,m,item.base.Height*mix(a,p,1)*(item.frames and NativeUiFrames.Ratio(item.frames,'height') or 1))
     elseif method=='DoSkew' then
-        local sx,sy=mix(1),mix(2)
+        local sx,sy=mix(a,p,1),mix(a,p,2)
         if item.skewX~=sx or item.skewY~=sy then item.skewX=sx;item.skewY=sy;item._skew_dirty=true end
     elseif method=='DoSkewX' then
-        local sx=mix(1)
+        local sx=mix(a,p,1)
         if item.skewX~=sx then item.skewX=sx;item._skew_dirty=true end
     elseif method=='DoSkewY' then
-        local sy=mix(1)
+        local sy=mix(a,p,1)
         if item.skewY~=sy then item.skewY=sy;item._skew_dirty=true end
     else error('Unmapped source UI method '..tostring(method)) end
+end
+local function isPreStartTerminal(a)
+    return a.instant or (not a.clock and (a.repeats or 0)==0 and math.max(a.start,a.finish)<=-2000)
 end
 function NativeUiMotion.Bind(module,entry)
     NativeUiMotion._all_done=false
@@ -343,6 +371,7 @@ function NativeUiMotion.Bind(module,entry)
     entry.motion_state=item
     if entry.text_state then entry.text_state.motion_state=item end
     if entry.strip_state then entry.strip_state.motion_state=item end
+    if entry.number_state then item.number_state=entry.number_state end
     for _,a in ipairs(item.motions) do
         if a.method=='DoAlpha' then
             xlua.load_assembly('UnityEngine.UI')
@@ -372,11 +401,17 @@ function NativeUiMotion.Bind(module,entry)
         end
     end
     NativeUiMotion.items[#NativeUiMotion.items+1]=item
+    if hasSkew then
+        if not NativeUiMotion._skew_items then NativeUiMotion._skew_items={} end
+        NativeUiMotion._skew_items[#NativeUiMotion._skew_items+1]=item
+    end
     if hasSys then NativeUiMotion._has_any_sys=true end
     item.first_active=1
     cachedFrameAspect=nil
     for i,a in ipairs(item.motions) do
-        if a.instant then apply(item,a,1);item.retired[i]=true end
+        if isPreStartTerminal(a) then
+            apply(item,a,1);item.retired[i]=true
+        end
     end
     while item.first_active<=#item.motions and item.retired[item.first_active] do
         item.first_active=item.first_active+1
@@ -421,7 +456,7 @@ function NativeUiMotion.Reset()
         end
         item.states={};item.retired={};item.first_active=1;item.last=nil;item.last_live=nil;item.sys0=nil;item.sys_last=nil;item.skewX=0;item.skewY=0
         for i,a in ipairs(item.motions) do
-            if a.instant then apply(item,a,1);item.retired[i]=true end
+            if isPreStartTerminal(a) then apply(item,a,1);item.retired[i]=true end
         end
         while item.first_active<=#item.motions and item.retired[item.first_active] do
             item.first_active=item.first_active+1
@@ -518,7 +553,7 @@ local function stepMotionFrame(tPrelude,tLive,sys)
                 end
                 end
             end
-            if item.has_skew and item._skew_dirty and (item.skew_wrap or item.skewX~=0 or item.skewY~=0) then
+            if item.has_skew and (item._skew_dirty or (item.skew_wrap and (item.skew_wrap.width==0 or item.skew_wrap.height==0 or item.skew_wrap.parent_size_zero))) and (item.skew_wrap or item.skewX~=0 or item.skewY~=0) then
                 syncSkew(item)
             end
             if not item.motions_done then actionsDone=false end
@@ -528,13 +563,33 @@ local function stepMotionFrame(tPrelude,tLive,sys)
     if actionsDone then NativeUiMotion._actions_done=true end
     if allDone then NativeUiMotion._all_done=true end
 end
-function NativeUiMotion.SyncSkews()
-    local U=CS and CS.UnityEngine
-    local time=U and U.Time
-    local fc=time and time.frameCount
-    if fc~=nil and (NativeUiNumber and (NativeUiNumber._dirty or 0)<=0) and (fc%60)~=0 then return end
-    for _,item in ipairs(NativeUiMotion.items) do
-        if item.has_skew and (item.skew_wrap or item.skewX~=0 or item.skewY~=0) then syncSkew(item) end
+function NativeUiMotion.SyncSkews(fc)
+    local skews=NativeUiMotion._skew_items
+    if skews and #skews==0 then return end
+    if fc==nil then
+        local U=CS and CS.UnityEngine
+        local time=U and U.Time
+        fc=time and time.frameCount
+    end
+    local list=skews or NativeUiMotion.items
+    local period=fc and fc//60
+    local poll=not period or period~=NativeUiMotion._skew_period
+    NativeUiMotion._skew_period=period
+    for _,item in ipairs(list) do
+        if item.has_skew and (item.skew_wrap or item.skewX~=0 or item.skewY~=0) then
+            local ns=item.number_state
+            local wrap=item.skew_wrap
+            local needsSize=wrap and (wrap.width==0 or wrap.height==0 or wrap.parent_size_zero)
+            if ns then
+                local nv=ns.layout_ver or 0
+                if item._skew_dirty or needsSize or item._last_num_ver~=nv or poll then
+                    syncSkew(item)
+                    item._last_num_ver=nv
+                end
+            elseif item._skew_dirty or needsSize or poll or (NativeUiNumber and (NativeUiNumber._dirty or 0)>0) then
+                syncSkew(item)
+            end
+        end
     end
 end
 function NativeUiMotion.Update(time,sys_time,playing,loaded)

@@ -5,11 +5,12 @@ the game's own importer. This is test preparation, not a conversion backend.
 """
 import hashlib
 import json
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 import zipfile
 
 from converter.compiler import skin_class
 from converter.output_contract import validate_native_key_package
+from converter.package_resources import archive_members, validate_resources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,14 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def inspect_native_package(package, keys):
     package = Path(package).resolve(strict=True)
     with zipfile.ZipFile(package) as archive:
-        names = archive.namelist()
-        for name in names:
-            path = name.replace('\\', '/')
-            if (path.startswith('/') or PureWindowsPath(path).drive or
-                    '..' in PurePosixPath(path).parts):
-                raise ValueError('Native package path escapes import directory')
-        if len(names) != len(set(names)):
-            raise ValueError('Ambiguous duplicate native package members')
+        names = archive_members(archive)
         binary = archive.read('info.asm')
         skin = skin_class().FromString(binary)
         scripts={name:archive.read(name) for name in ('native_ui.lua','native_ui.json') if name in names}
@@ -39,18 +33,9 @@ def inspect_native_package(package, keys):
             selected_runtimes=[branch['data'] for branch in branches if branch['keys']==keys]
         elif skin.meta.key.keys != keys:
             raise ValueError('Native package Key count does not match chart')
-        images = [module.image for module in skin.modules if module.HasField('image')]
-        images += [image for module in skin.modules for image in module.note.images]
-        images += [image for module in skin.modules for image in module.images.items]
-        missing = sorted({image.file for image in images if image.file and image.file not in names})
-        for image in images:
-            if image.filebase and image.frames:
-                missing.extend(image.filebase+str(i)+'.png' for i in range(image.filestart,image.filestart+image.frames)
-                               if image.filebase+str(i)+'.png' not in names)
-        missing.extend(module.sound.file for module in skin.modules if module.HasField('sound') and module.sound.file not in names)
-        missing.extend(module.number.file for module in skin.modules if module.HasField('number') and module.number.file not in names)
-        if missing:
-            raise ValueError('Native package image resources missing: ' + ', '.join(missing))
+        validate_resources(skin,names,scripts,archive.read('info.json') if 'info.json' in names else None)
+        if archive.testzip() is not None:
+            raise ValueError('MSP 压缩校验失败')
     # Deliberately do not inherit a receipt's claimed passes or assume that
     # the absence of an error proves rendered content / online acceptance.
     compiled = {'keys': keys, 'errors': 0, 'issues': [], 'ui_rounding_height': 600,

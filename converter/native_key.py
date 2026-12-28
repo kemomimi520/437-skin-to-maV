@@ -14,9 +14,8 @@ from pathlib import Path
 import re
 import shutil
 from PIL import Image
-import io
 
-from .assets import Assets, frame_spec
+from .assets import Assets, frame_spec, png_bytes
 from .common import ROOT, DATA, font_bank, lua, skin_class, skin_info_payload
 from .mui import (parse, pair, numeric_pair_program, split_values, native_scalar, native_dimension, native_integer,
                   native_float, native_toggle, is_key_scene_definition, is_scene_custom, touch_coordinates)
@@ -24,16 +23,67 @@ from .native_numeric import expression, float32
 from .native_ui_motion import compile_ui_motion
 from .native_ui_projection import director_projection
 from .native_ui_musicbar import compile_musicbar
-from .native_note_images import hold_body_canvas, hold_body_slice_edges
+from .native_note_images import hold_body_canvas, hold_body_slice_edges, projected_body_texture
 from .native_note_factory import require_mapped_hold_factories
 from .native_scale3_layout import range_layout
 from .legacy_note_space import LEGACY_KEYUIS_BASE_SCALE,display_window
 from .context import UI_PROJECTION_1024_600
 from .legacy_plane import from_document
 from .layers import scene_key
+from .output_contract import check_output
 
 
-def basic_script(data):
+def _compact_lua(text):
+    out=[]
+    for line in text.splitlines():
+        s=line.strip()
+        if not s or s.startswith('--'):continue
+        out.append(s)
+    return '\n'.join(out)
+
+
+def _read_lua(filename):
+    return _compact_lua(Path(__file__).with_name(filename).read_text(encoding='utf-8'))
+
+
+def _branch_core_key(data):
+    return (
+        bool(data.get('native_frame_driver')),
+        bool(data.get('native_painter')),
+        bool(data.get('scale3_recipes')),
+        bool(data.get('source_visual_pool')),
+        bool(data.get('hold_policy') or data.get('hold_policies')),
+        bool(data.get('admission_policy')),
+    )
+
+
+def _branch_optional_features(data):
+    entries=data.get('entries',[])
+    variants=[data,*(row['branch_config'] for row in data.get('configs',()) if row.get('branch_config'))]
+    has_bar=any(v.get('source_bar') for v in variants)
+    has_musicbar=any(e.get('source_musicbar') for e in entries)
+    return {
+        'sampling':has_bar or any(e.get('source_texture') or e.get('source_frames') or e.get('source_meter') or e.get('source_strip') or e.get('source_events') or e.get('source_judge_counter') or e.get('source_musicbar') for e in entries),
+        'bars':has_bar or any(v.get('suppress_native_bar') for v in variants),
+        'frames':bool(any(e.get('source_frames') or e.get('source_events') for e in entries)),
+        'events':bool(any(e.get('source_events') for e in entries)),
+        'touches':any(v.get('touches') for v in variants),
+        'frame_rate':bool(any(e.get('source_frame_interval') for e in entries)),
+        'number':bool(any(e.get('source_number') or e.get('source_judge_counter_number') for e in entries)),
+        'projection':bool(has_musicbar or any(e.get('source_judge_counter_number') or e.get('source_projection') for e in entries)),
+        'judge':bool(any(e.get('source_judge_counter_number') for e in entries)),
+        'musicbar':bool(has_musicbar),
+        'text':bool(any(e.get('source_text') for e in entries)),
+        'font_outline':bool(any(e['source_text'].get('font',{}).get('hybrid_os_fallback') or e['source_text'].get('font',{}).get('native_outline_file') for e in entries if e.get('source_text'))),
+        'meter':bool(any(e.get('source_meter') for e in entries)),
+        'strip':bool(any(e.get('source_strip') for e in entries)),
+        'blend':bool(any(e.get('source_blend') for e in entries)),
+        'motion':bool(any(e.get('source_motion') for e in entries)),
+        'plane_ui':bool(any(e.get('source_plane_ui') for e in entries)),
+    }
+
+
+def basic_script(data, *, _feature_union=None):
     if 'native_multikey_branches' in data:
         from .native_multikey import basic_script as multikey_script
         return multikey_script(data)
@@ -42,87 +92,99 @@ def basic_script(data):
     adapter=''
     if data.get('native_frame_driver'):
         if not data.get('admission_policy'):raise ValueError('Native frame driver requires original Key admission')
-        adapter+=Path(__file__).with_name('native_frame_driver.lua').read_text(encoding='utf-8')+'\n'
+        adapter+=_read_lua('native_frame_driver.lua')+'\n'
     # Define the painter callbacks BEFORE Scale3's closure captures them.
     # Lua locals declared later in the chunk are not forward-visible.
     if data.get('native_painter'):
         if not data.get('scale3_recipes') or not data.get('admission_policy'):
             raise ValueError('Native painter is restricted to the controlled Scale3 admission candidate')
         for filename in ('native_painter_slots.lua','native_painter.lua'):
-            adapter+=Path(__file__).with_name(filename).read_text(encoding='utf-8')+'\n'
+            adapter+=_read_lua(filename)+'\n'
     if data.get('scale3_recipes'):
         for filename in ('native_scale3_sprite.lua','native_scale3_rect.lua','native_scale3_admission.lua'):
-            adapter+=Path(__file__).with_name(filename).read_text(encoding='utf-8')+'\n'
+            adapter+=_read_lua(filename)+'\n'
     if data.get('source_visual_pool'):
         if not data.get('scale3_recipes') or not data.get('native_frame_driver') or data.get('native_painter'):
             raise ValueError('Source FIFO visuals require the post-native driver and their own source sorting')
         adapter+='local UnityBridge={Float=scale3float}\n'
         for filename in ('native_bindings.lua','legacy_clock.lua','legacy_note_identity.lua','legacy_note_sort.lua'):
-            adapter+=Path(__file__).with_name(filename).read_text(encoding='utf-8')+'\n'
+            adapter+=_read_lua(filename)+'\n'
         order=Path(__file__).with_name('native_source_order.lua').read_text(encoding='utf-8')
         body=Path(__file__).with_name('legacy_source_order.lua').read_text(encoding='utf-8')
-        adapter+=order.replace('-- SOURCE_ORDER_BODY',body)+'\n'
+        adapter+=_compact_lua(order.replace('-- SOURCE_ORDER_BODY',body))+'\n'
         # The pure retained OSU reader precedes its old Free bridge entry.
         # Include only that parser, never the Chart/Note Free API wrapper.
         osu=Path(__file__).with_name('legacy_osu.lua').read_text(encoding='utf-8')
-        adapter+=osu.split('\nfunction UnityBridge.LegacyOsuInput(',1)[0]+'\n'
+        adapter+=_compact_lua(osu.split('\nfunction UnityBridge.LegacyOsuInput(',1)[0])+'\n'
         for filename in ('legacy_scroll.lua','legacy_lifetime.lua','native_source_input.lua','native_source_part3.lua','native_source_geometry.lua','native_source_factory.lua','native_source_part3_mesh.lua','native_source_motion.lua','native_source_motion_groups.lua','native_source_pool.lua'):
-            adapter+=Path(__file__).with_name(filename).read_text(encoding='utf-8')+'\n'
+            adapter+=_read_lua(filename)+'\n'
     if data.get('hold_policy') or data.get('hold_policies'):
-        adapter+=Path(__file__).with_name('native_hold_visual.lua').read_text(encoding='utf-8')+'\n'
+        adapter+=_read_lua('native_hold_visual.lua')+'\n'
     if data.get('admission_policy'):
-        adapter+=Path(__file__).with_name('native_note_admission.lua').read_text(encoding='utf-8')+'\n'
-    has_musicbar=any(e.get('source_musicbar') for e in data.get('entries',[]))
-    if has_musicbar and not (data.get('source_visual_pool') and data.get('native_frame_driver')):
+        adapter+=_read_lua('native_note_admission.lua')+'\n'
+    own_feats=_branch_optional_features(data)
+    if own_feats['musicbar'] and not (data.get('source_visual_pool') and data.get('native_frame_driver')):
         raise ValueError('Source musicbar requires the original source visual context and post-native frame driver')
+    feats={k:(own_feats[k] or bool(_feature_union and _feature_union.get(k))) for k in own_feats}
     def scoped_module(symbol, filename):
-        code=Path(__file__).with_name(filename).read_text(encoding='utf-8')
+        code=_read_lua(filename)
         return f'{symbol}=(function()\n{code}\nreturn {symbol}\nend)()\n'
     parts=[]
-    if data.get('source_bar') or any(e.get('source_texture') or e.get('source_frames') or e.get('source_meter') or e.get('source_strip') or e.get('source_events') or e.get('source_judge_counter') or e.get('source_musicbar') for e in data.get('entries',[])):
+    if feats['sampling']:
         parts.append(('NativeUiSampling',scoped_module('NativeUiSampling','native_ui_sampling.lua')))
-    if data.get('source_bar') or data.get('suppress_native_bar'):
+    if feats['bars']:
         parts.append(('NativeSourceBars',scoped_module('NativeSourceBars','native_source_bar.lua')))
-    if any(e.get('source_frames') or e.get('source_events') for e in data.get('entries',[])):
+    if feats['frames']:
         parts.append(('NativeUiFrames',scoped_module('NativeUiFrames','native_ui_frames.lua')))
-    if any(e.get('source_events') for e in data.get('entries',[])):
+    if feats['events']:
         parts.append(('NativeUiEvents',scoped_module('NativeUiEvents','native_ui_events.lua')))
-    if data.get('touches'):
+    if feats['touches']:
         parts.append(('NativeUiTouch',scoped_module('NativeUiTouch','native_ui_touch.lua')))
-    if any(e.get('source_frame_interval') for e in data.get('entries',[])):
+    if feats['frame_rate']:
         parts.append(('NativeUiFrameRate',scoped_module('NativeUiFrameRate','native_ui_frame_rate.lua')))
-    if any(e.get('source_number') or e.get('source_judge_counter_number') for e in data.get('entries',[])):
+    if feats['number']:
         parts.append(('NativeUiNumber',scoped_module('NativeUiNumber','native_ui_number.lua')))
-    if has_musicbar or any(e.get('source_judge_counter_number') or e.get('source_projection') for e in data.get('entries',[])):
+    if feats['projection']:
         parts.append(('NativeUiProjection',scoped_module('NativeUiProjection','native_ui_projection.lua')))
-    if any(e.get('source_judge_counter_number') for e in data.get('entries',[])):
+    if feats['judge']:
         parts.append(('NativeUiJudge',scoped_module('NativeUiJudge','native_ui_judge.lua')))
-    if has_musicbar:
+    if feats['musicbar']:
         parts.append(('NativeUiMusicbar',scoped_module('NativeUiMusicbar','native_ui_musicbar.lua')))
-    if any(e.get('source_text') for e in data.get('entries',[])):
-        font_scripts=Path(__file__).with_name('font_cache.lua').read_text(encoding='utf8')
-        if any(e['source_text'].get('font',{}).get('hybrid_os_fallback') or e['source_text'].get('font',{}).get('native_outline_file') for e in data.get('entries',[]) if e.get('source_text')):
-            font_scripts=Path(__file__).with_name('font_outline.lua').read_text(encoding='utf8')+'\n'+font_scripts
+    if feats['text']:
+        font_scripts=_read_lua('font_cache.lua')
+        if feats['font_outline']:
+            font_scripts=_read_lua('font_outline.lua')+'\n'+font_scripts
         parts.append(('NativeUiText',scoped_module('NativeUiText','native_ui_text.lua')+
             'do local UnityBridge=NativeUiText\n'+font_scripts+'\nend\n'))
-    if any(e.get('source_meter') for e in data.get('entries',[])):
+    if feats['meter']:
         parts.append(('NativeUiMeter',scoped_module('NativeUiMeter','native_ui_meter.lua')))
-    if any(e.get('source_strip') for e in data.get('entries',[])):
+    if feats['strip']:
         parts.append(('LegacyStrip',scoped_module('LegacyStrip','strip_geometry.lua')))
         parts.append(('NativeUiStrip',scoped_module('NativeUiStrip','native_ui_strip.lua')))
-    if any(e.get('source_blend') for e in data.get('entries',[])):
+    if feats['blend']:
         parts.append(('NativeUiBlend',scoped_module('NativeUiBlend','native_ui_blend.lua')))
-    if any(e.get('source_motion') for e in data.get('entries',[])):
+    if feats['motion']:
         parts.append(('NativeUiMotion',scoped_module('NativeUiMotion','native_ui_source_motion.lua')))
-    if any(e.get('source_plane_ui') for e in data.get('entries',[])):
+    if feats['plane_ui']:
         parts.append(('NativeSourcePlaneUI',scoped_module('NativeSourcePlaneUI','native_source_plane_ui.lua')))
     if parts:
         adapter+='local '+','.join(sym for sym,_ in parts)+'\n'+''.join(code for _,code in parts)
-    script='local DATA = '+lua(data)+'\n'+adapter+(Path(__file__).with_name('native_ui.lua')).read_text(encoding='utf-8')
-    if has_musicbar:
-        script+='\n'+Path(__file__).with_name('native_ui_musicbar_hooks.lua').read_text(encoding='utf-8')+'\n'
-    if data.get('touches'):
-        script+='\nlocal nativeTouchOriginalInit=Init;local nativeTouchOriginalUpdate=Update\nfunction Init() nativeTouchOriginalInit();NativeUiTouch.Bind(DATA) end\nfunction Update() if nativeTouchOriginalUpdate then nativeTouchOriginalUpdate() end;NativeUiTouch.Update() end\n'
+    script='local DATA = '+lua(data)+'\n'+adapter+_read_lua('native_ui.lua')
+    if feats['musicbar']:
+        mb_hooks=_read_lua('native_ui_musicbar_hooks.lua')
+        if _feature_union is not None:
+            script+='\nif (function() for _,e in ipairs(DATA.entries) do if e.source_musicbar then return true end end return false end)() then\n'+mb_hooks+'\nend\n'
+        else:
+            script+='\n'+mb_hooks+'\n'
+    if feats['touches']:
+        if data.get('native_frame_driver'):
+            t_hooks='local nativeTouchOriginalInit=Init;local nativeTouchOriginalVarChange=OnVarChange\nfunction Init() nativeTouchOriginalInit();NativeUiTouch.Bind(DATA) end\nfunction OnVarChange(...) if nativeTouchOriginalVarChange then nativeTouchOriginalVarChange(...) end;NativeUiTouch.Update() end'
+        else:
+            t_hooks='local nativeTouchOriginalInit=Init;local nativeTouchOriginalUpdate=Update\nfunction Init() nativeTouchOriginalInit();NativeUiTouch.Bind(DATA) end\nfunction Update() if nativeTouchOriginalUpdate then nativeTouchOriginalUpdate() end;NativeUiTouch.Update() end'
+        if _feature_union is not None:
+            script+='\nif DATA.touches and #DATA.touches>0 then\n'+t_hooks+'\nend\n'
+        else:
+            script+='\n'+t_hooks+'\n'
     if data.get('scale3_recipes'):
         script+='\nlocal scale3OriginalInit=Init\nfunction Init() if nativePrepareRuntimeData then nativePrepareRuntimeData(DATA);DATA._skip_next_prepare=true end;initScale3Admission(DATA);scale3OriginalInit() end\n'
     return script.encode('utf-8')
@@ -174,7 +236,12 @@ def _copy_skin_cover(source: Path, preview_info: dict, destination: Path) -> str
     return ''
 
 
-def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source_platform='windows', phone_predicate: bool | None = None, progress=lambda value:None, font_build_context=None):
+def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source_platform='windows', phone_predicate: bool | None = None, progress=lambda value:None, font_build_context=None, encode_png=png_bytes):
+    if type(keys) is not int or not 1 <= keys <= 64:
+        raise ValueError('Key 键数必须在 1 到 64 之间')
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise ValueError('宽高比必须是有限正数')
+    check_output(destination)
     source, destination = Path(source).resolve(), Path(destination).resolve()
     if destination == source or destination.is_relative_to(source):
         raise ValueError('Native output must be outside source skin')
@@ -189,14 +256,14 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         raise ValueError('\n'.join(issue.message for issue in parse_errors))
     # Dispatch before destination creation, asset resolution or image work.
     # An unused tex5/tex3 must not mask a different native factory contract.
+    lane_names={f'note-{lane}' for lane in range(1,keys+1)}
     note_factories=require_mapped_hold_factories({name:item for name,item in doc.elements.items()
-                                               if name in {f'note-{lane}' for lane in range(1,keys+1)}})
+                                               if name in lane_names})
     factory_names={plan.name for plan in note_factories.values()}
     # Keep every original note factory on its lane.  Part3 owns a projected
     # source mesh; Scale3Part3 and Tile3 use their own native segment/tile
     # contracts in the source queue.  They must never be relabelled as the
     # default whole-image Scale3 branch.
-    part3_factories={'part3'}
     source_factories={'part3','scale3part3','tile3'}
     supported_factories={'scale3',*source_factories}
     source_supported=bool(note_factories) and factory_names.issubset(supported_factories)
@@ -207,6 +274,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
     defaults = DATA/'legacy'
     if not defaults.is_dir(): defaults=ROOT/'analysis/malody-4.3.7/resources'
     assets = Assets(source, defaults, destination, doc.packs)
+    assets.encode_png = encode_png
     font_context=font_build_context if font_build_context is not None else {}
     font_groups={}
     for item in doc.elements.values():
@@ -300,8 +368,8 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
     def _missing_blank_texture():
         nonlocal _missing_blank
         if _missing_blank is None:
-            buf=io.BytesIO();Image.new('RGBA',(1,1),(0,0,0,0)).save(buf,format='PNG')
-            blob=buf.getvalue();rel=hashlib.sha256(blob).hexdigest()[:24]+'.png'
+            blob=encode_png(Image.new('RGBA',(1,1),(0,0,0,0)))
+            rel=hashlib.sha256(blob).hexdigest()[:24]+'.png'
             path=destination/rel
             if not path.exists():path.write_bytes(blob)
             _missing_blank={'file':rel,'width':1,'height':1,'frame_height':1,'trim':[0,0,1,1],'source_texture_clamp':False,'missing':True}
@@ -312,7 +380,8 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
             attr='tex'+suffix
         if is_scene_custom(item) and native_integer(item.attrs.get('type'))==3:
             attr='frame'+suffix  # StateAnimator never uses a competing tex.
-        if re.fullmatch(r'(press|hit)-\d+',item.name):attr='frame'+suffix
+        if item.name in ('hit-fast','hit-slow') or re.fullmatch(r'(press|hit)-\d+',item.name):
+            attr='frame'+suffix
         if attr not in item.attrs:return []
         strip=is_scene_custom(item) and native_integer(item.attrs.get('type'))==4
         flip=0 if note or item.name=='bar' or strip else {0:1,1:2,2:3}.get(native_integer(item.attrs.get('flip'),-1),0)
@@ -440,7 +509,12 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
             return True
         if re.fullmatch(r'key-(\d+)',name):
             return not mascot_keys
-        return bool(re.fullmatch(r'_(?:button.*|bottom.*|buttom|bgb|bg2|bk2|bg|line-\d+|upline-\d+|judgeline\d*)',name))
+        if name in ('_bg','_bg2','_bgb','_bk2'):
+            # A generic background can also be the fill of a HUD widget.
+            # Keep root siblings on the same canvas in 437 creation order.
+            # Only members of the legacy play plane belong below the cover.
+            return painter_keys[name][:2]==note_scene_key[:2]
+        return bool(re.fullmatch(r'_(?:button.*|bottom.*|buttom|line-\d+|upline-\d+|judgeline\d*)',name))
     def base(item, module, name=None, alpha=None, tint=True):
         module.meta.desc=name or item.name
         anchor=native_integer(item.attrs.get('anchor'),4)
@@ -592,6 +666,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
     skin.meta.key.judge_pos=round(judge_line*1.5/skin.meta.key.scale-160)
     angle=native_integer(doc.directives.get('angle'))
     applied3d='3d' in doc.features
+    if not applied3d:angle=0
     skin.meta.key.angle=angle;skin.meta.key.use3_d=applied3d
     if applied3d and not legacy_plane:warning('native-key-projection','旧版 3D 投影上下文缺失；新版原生角度保留但此场景不具备 1:1 证明')
     if source_supported:
@@ -618,9 +693,9 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         else:
             warning('native-source-whole-unverified' if source_whole else 'native-source-part3-unverified',
                 ('整图 Scale3' if source_whole else 'Part3')+' 已接入源视觉队列；完整界面、平台、Mods 和上传验收尚未完成，不能作为通用成品交付')
-    blank=Image.new('RGBA',(2,2));buffer=io.BytesIO();blank.save(buffer,format='PNG')
-    blank_name=hashlib.sha256(buffer.getvalue()).hexdigest()[:24]+'.png'
-    (destination/blank_name).write_bytes(buffer.getvalue())
+    blank_blob=encode_png(Image.new('RGBA',(2,2)))
+    blank_name=hashlib.sha256(blank_blob).hexdigest()[:24]+'.png'
+    (destination/blank_name).write_bytes(blank_blob)
     def _bleed_transparent_rgb(img):
         from PIL import ImageChops
         rgba=img.convert('RGBA')
@@ -651,7 +726,47 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
             cur_rgb,cur_mask=next_rgb,next_mask
         cr,cg,cb=cur_rgb.split()
         return Image.merge('RGBA',(cr,cg,cb,a))
+    # Repeated lanes commonly share large LN images. Cache only the emitted
+    # file names and coordinates, scoped to this branch and its output folder.
+    body_images={}
+    def part3_body_image(texture,head_width,anchor_x):
+        if texture.get('tiles'):
+            # A Part3 body binds a single sprite. Its first tile is not a
+            # replacement for the entire texture.
+            raise ValueError('Part3 条身超出单张纹理的已验证尺寸')
+        projected=bool(source_supported and legacy_plane and
+                       head_width*max(anchor_x,1-anchor_x)>spacing*.5)
+        key=(texture['file'],None if projected else (head_width,anchor_x))
+        if key in body_images:return body_images[key]
+        with Image.open(destination/texture['file']) as original:
+            body_image=original.convert('RGBA')
+        if projected:
+            padded,uv=projected_body_texture(body_image)
+        else:
+            canvas,info=hold_body_canvas(body_image,width=head_width,lane_width=spacing,
+                                         anchor_x=anchor_x,return_info=True)
+            padded=hold_body_slice_edges(canvas)
+            uv=[info['left']/info['canvas_width'],1/padded.height,
+                (info['left']+info['width'])/info['canvas_width'],(1+info['height'])/padded.height]
+        blob=encode_png(padded)
+        filename=hashlib.sha256(blob).hexdigest()[:24]+'.png'
+        (destination/filename).write_bytes(blob)
+        body_images[key]=(filename,uv)
+        return body_images[key]
+    overlap_images={}
     def overlap_image(target,item,texture,size):
+        anchor=native_integer(item.attrs.get('anchor'),4)
+        if anchor not in range(9):anchor=6
+        key=(texture['file'],texture['width'],texture['height'],tuple(texture.get('trim') or ()),
+             tuple(size),anchor,judge_offsets[item.name])
+        cached=overlap_images.get(key)
+        if cached is not None:
+            target.file,target.height,coords=cached
+            return coords
+        coords=build_overlap_image(target,item,texture,size,anchor)
+        overlap_images[key]=(target.file,target.height,coords)
+        return coords
+    def build_overlap_image(target,item,texture,size,anchor):
         # The native overlap is a SpriteRenderer owned by PlayNoteKeySkin.
         # It keeps intrinsic sprite dimensions, unlike the fixed lane-width
         # sliced head. Encode the original anchor in the transparent canvas;
@@ -668,8 +783,6 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         if max(target_size)>16384:raise ValueError(f'{item.name}: 原音符的比例适配超出已验证纹理尺寸')
         if image.size!=target_size:
             image=_bleed_transparent_rgb(Image.merge('RGBA',[channel.resize(target_size,Image.Resampling.BILINEAR) for channel in image.split()]))
-        anchor=native_integer(item.attrs.get('anchor'),4)
-        if anchor not in range(9):anchor=6
         ax=(anchor%3)*.5;ay=1-(anchor//3)*.5
         left=-ax*image.width
         top=-(1-ay)*image.height+judge_offsets[item.name]*density
@@ -680,7 +793,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         canvas=Image.new('RGBA',(extent,extent))
         paste_x=round(canvas.width/2+left);paste_y=round(canvas.height/2+top)
         canvas.paste(image,(paste_x,paste_y))
-        encoded=io.BytesIO();canvas.save(encoded,format='PNG');blob=encoded.getvalue()
+        blob=encode_png(canvas)
         filename=hashlib.sha256(blob).hexdigest()[:24]+'.png';(destination/filename).write_bytes(blob)
         target.file=filename;target.height=(extent/density)*.015/skin.meta.key.scale
         # Projected Part3 mesh draws the source Sprite rectangle, not the padded
@@ -705,7 +818,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         part3_body_uv=None
         tap_head_uv=None;hold_head_uv=None;tail_uv=None;chord_head_uv=None
         tap_head_trim=None;hold_head_trim=None;tail_trim=None;chord_head_trim=None
-        tap_head_file=None;hold_head_file=None;tail_file=None;body_file=None
+        tap_head_file=None;hold_head_file=None;tail_file=None;body_file=None;chord_head_file=None
         # CreateNoteSprite (437 0x4f29f0) dispatches the LN factory BEFORE
         # choosing images. tex5 is the optional LN head, tex3 falls back to
         # that head, and tex2 is REQUIRED. tex4 is the alternate chord image.
@@ -759,6 +872,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 if slot==0:
                     if chord and (kind==7 or lane_factory in source_factories):
                         chord_head_uv,chord_head_trim=overlap_image(image,item,chord[0],size)
+                        chord_head_file=image.file
                     else:
                         image.file=blank_name;image.height=1
                 elif kind==6 and (slot==2 or lane_factory=='scale3' and slot in (3,4)):
@@ -787,25 +901,13 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                         # Tile3 repeats the raw body texture; no nine-slice
                         # boundaries may be injected into its source.
                         image.file=textures[0]['file'];image.height=1
-                    else:
-                        with Image.open(destination/textures[0]['file']) as original:body_image=original.convert('RGBA')
+                    elif lane_factory=='part3':
                         anchor=native_integer(item.attrs.get('anchor'),4)
                         if anchor not in range(9):anchor=6
                         try:
-                            canvas,canvas_info=hold_body_canvas(body_image,width=head_width,
-                                lane_width=spacing,anchor_x=(anchor%3)*.5,return_info=True)
-                            padded=hold_body_slice_edges(canvas)
-                            if lane_factory=='part3':
-                                part3_body_uv=[canvas_info['left']/canvas_info['canvas_width'],
-                                    1/padded.height,
-                                    (canvas_info['left']+canvas_info['width'])/canvas_info['canvas_width'],
-                                    (1+canvas_info['height'])/padded.height]
+                            image.file,part3_body_uv=part3_body_image(textures[0],head_width,(anchor%3)*.5)
                         except ValueError as exc:
                             error('native-body-width',f'{item.name}: {exc}')
-                        else:
-                            encoded=io.BytesIO();padded.save(encoded,format='PNG');blob=encoded.getvalue()
-                            filename=hashlib.sha256(blob).hexdigest()[:24]+'.png';(destination/filename).write_bytes(blob)
-                            image.file=filename
                         image.slice.extend([0,1,0,1])
                     if kind==6 and slot==1:body_file=image.file
         resolved[item.name]='native_key_note'
@@ -859,6 +961,9 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 'note_color':note_color,
                 'note_opacity':note_alpha,
                 'legacy_projected':bool(legacy_plane)}
+            if chord_head_file:
+                recipe_row['chord_head_file']=chord_head_file
+                recipe_row['chord_head_size']=list(map(float32,sprite_dimensions(size,chord[0])))
             px_pair=pair(doc,item,'pos')[0];ex_pair=pair(doc,item,'pos2')[0]
             sx_pair,sy_pair=pair(doc,item,'size')
             s2_pair=pair(doc,item,'size2')[0] if 'size2' in item.attrs else [0.0,0.0]
@@ -913,14 +1018,25 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
             if active and lane_factory not in source_factories and any(abs(a-b)>.0001 for a,b in zip(size,final)):
                 error('native-key-size2',f'{item.name}: 437 的有效双端尺寸变化尚未映射到普通原生 Key')
         if len(head)>1 or len(body)>1 or len(tail)>1:error('native-note-frames',f'{item.name}: note frame banks require a native appearance mapping')
-        if 'tex4' in item.attrs:
-            warning('native-chord-appearance',f'{item.name}: source chord-specific appearance has no verified ordinary native condition yet')
+        if 'tex4' in item.attrs and not (
+            lane_factory=='part3' and source_supported and legacy_plane and chord
+            and not chord[0].get('missing') and chord_head_file and chord_head_uv
+        ):
+            warning('native-chord-appearance',f'{item.name}: chord-specific tex4 requires a resolved Part3 alternate and source projection')
     for name,item in doc.elements.items():
         if name.startswith('note-') or not is_key_scene_definition(item):continue
         indexed=re.fullmatch(r'(key|hit|press|judge)-(\d+)',name)
         if indexed and not 1<=int(indexed[2])<=keys:continue
         progress('正在生成原生组件：'+name)
         try:
+            # KeyUIS 005a9a00 passes both timing labels (0x84/0x85) to
+            # EventFactory 0050a210. It only builds an animator with frame
+            # (0x78). A layout-only override has no sprite of its own.
+            timing_spec=None
+            if name in ('hit-fast','hit-slow'):
+                timing_spec=frame_spec(item.attrs.get('frame',''))
+                if not timing_spec:
+                    resolved[name]='original_factory_no_visual';continue
             if indexed and indexed[1]=='judge':
                 kind=native_integer(item.attrs['type']) if 'type' in item.attrs else None
                 spec=frame_spec(item.attrs.get('frame',''))
@@ -974,7 +1090,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                     # available, while number_config retains the real bank.
                     for i in range(12):
                         glyph_path=destination/f'{number_prefix}{i}.png'
-                        if not glyph_path.exists():Image.new('RGBA',(1,1)).save(glyph_path)
+                        if not glyph_path.exists():glyph_path.write_bytes(encode_png(Image.new('RGBA',(1,1))))
                     module=skin.modules.add(usage=99,type=5000);row=base(item,module)
                     if row['motions']:
                         raise ValueError('Original type=2 judge stops parent actions on hit; source motion composition is not yet mapped')
@@ -1282,7 +1398,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 # provider slots; the layout adapter hides/skips those slots.
                 for index in range(12):
                     target=destination/f'{prefix}{index}.png'
-                    if not target.exists():Image.new('RGBA',(1,1)).save(target)
+                    if not target.exists():target.write_bytes(encode_png(Image.new('RGBA',(1,1))))
                 source_height=math.trunc(native_dimension(doc,item,'fsize',20))
                 if source_height<=0:raise ValueError('Original NumberSprite nonpositive height is not mapped')
                 module=skin.modules.add(usage=99,type=5003);row=base(item,module)
@@ -1293,6 +1409,11 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                     'spacing':float32(dimensions(item,'pos2')[0]*doc.ui_rounding_height/720) if 'pos2' in item.attrs else 1,
                     'proportional':native_integer(item.attrs.get('type2'))!=0,
                     'units_per_pixel':1080/doc.ui_rounding_height}
+                # 437 Key HUD (005a08c0) supplies its own combo feedback even
+                # without an MUI motion. Keep explicitly animated numbers on
+                # their authored tracks. Handles are renamed in merged MSPs.
+                if token=='combo' and not row['motions']:
+                    row['source_number']['combo_effect']=True
                 attach_plane_ui(item,module,row,number=True)
                 if row not in ui['entries']:ui['entries'].append(row)
                 disabled.add({'score':3,'combo':4,'acc':5,'maxcombo':4}[token]);resolved[name]='native_number';continue
@@ -1430,16 +1551,14 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                         warning('native-event-frame-size-motion',f'{name}: StateAnimator 换帧与尺寸动画按原顺序组合，仍需原生逐帧验收')
                 disabled.add(13 if event_kind=='press' else 12)
                 resolved[name]='native_'+event_kind+'_state_animator';continue
-            if name in ('hit-fast','hit-slow'):
-                spec=frame_spec(item.attrs.get('frame',''))
-                if not spec:resolved[name]='original_factory_no_visual';continue
+            if timing_spec:
                 module=skin.modules.add(usage=99,type=5000);row=base(item,module)
                 native_image(module.image,item,textures[:1],width_i,height_i,allow_native_pct=False,row=row)
                 if not attach_plane_ui(item,module,row) and not row['motions']:source_sprite_projection(item,row)
                 event_interval(item,row);interval=row.pop('source_frame_interval')
                 row['source_events']={'kind':'timing','fast':name=='hit-fast','interval':interval,
                     'banks':[{'frames':[{k:f[k] for k in ('file','width','height')} for f in textures],
-                              'repeat_count':-1 if spec[3]=='+' else 0,'keep_last':spec[3]=='~'}]}
+                              'repeat_count':-1 if timing_spec[3]=='+' else 0,'keep_last':timing_spec[3]=='~'}]}
                 if row['motions']:
                     row['source_motion']=True
                     if any(m['method'] in ('DoWidth','DoHeight','DoResize') for m in row['motions']):
@@ -1513,7 +1632,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
     skin.disabled.extend(sorted(disabled))
     if ui.get('source_visual_pool') and not ui.get('source_bar'):
         ui['suppress_native_bar']=True
-    if ui['entries'] or ui.get('hold_policy') or ui.get('source_visual_pool') or ui.get('suppress_native_bar') or ui.get('hitsounds'):
+    if ui['entries'] or ui['touches'] or ui.get('hold_policy') or ui.get('source_visual_pool') or ui.get('suppress_native_bar') or ui.get('hitsounds'):
         skin.meta.script='native_ui.lua'
         (destination/'native_ui.json').write_text(json.dumps(ui,ensure_ascii=False,allow_nan=False),encoding='utf-8')
         (destination/'native_ui.lua').write_bytes(basic_script(ui))
@@ -1536,5 +1655,5 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
     binary=skin.SerializeToString(deterministic=True)
     (destination/'info.asm').write_bytes(binary)
     (destination/'info.json').write_text(json.dumps(skin_info_payload(skin.meta,keys),ensure_ascii=False),encoding='utf-8')
-    (destination/'conversion-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    (destination/'conversion-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8',newline='\n')
     return report

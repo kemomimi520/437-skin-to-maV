@@ -22,6 +22,7 @@ function LegacyLifetime.New(scroll,distance,judgeAhead)
     for _,n in pairs(scroll.notes) do notes[#notes+1]=n end
     table.sort(notes,function(a,b)
         if a.legacy_order and b.legacy_order then return a.legacy_order<b.legacy_order end
+        if scroll.absolute and a.time~=b.time then return a.time<b.time end
         return a.beat==b.beat and (a.source_order or a.nid)<(b.source_order or b.nid) or a.beat<b.beat
     end)
     return {scroll=scroll,notes=notes,distance=distance,judgeAhead=judgeAhead,
@@ -80,7 +81,7 @@ function LegacyLifetime.Step(state,judgeTime,displayTime,frame)
     while state.next<=#state.notes do
         local n=state.notes[state.next]
         if judgeTime+state.judgeAhead<n.time and y+state.distance<n.display_y then break end
-        local kind=tostring(n.lane)..(n.endtime>n.time and ':hold' or ':tap')
+        local kind=n.lane*2+(n.endtime>n.time and 1 or 0)
         local pool=state.pools[kind]
         if not pool then pool={};state.pools[kind]=pool end
         local slot
@@ -118,12 +119,26 @@ function LegacyLifetime.Step(state,judgeTime,displayTime,frame)
         -- but rebuild its render view only when membership/ownership changes.
         -- Visibility only changes busy: keep hidden current owners here so
         -- reverse scrolling can still update and reveal them.
-        local active,drawables={},{}
+        local active,drawables
+        if frame then
+            active=state._active_buf
+            if not active then active={};state._active_buf=active end
+            drawables=state._drawable_buf
+            if not drawables then drawables={};state._drawable_buf=drawables end
+        else
+            active,drawables={},{}
+        end
+        local ai,di=0,0
         for i=state.first,lastIdx do
-            local row=state.active[i];active[#active+1]=row
+            local row=state.active[i]
+            ai=ai+1;active[ai]=row
             if row.slot.owner==row.note and not row.slot.cullHidden then
-                drawables[#drawables+1]=row
+                di=di+1;drawables[di]=row
             end
+        end
+        if frame then
+            for i=#active,ai+1,-1 do active[i]=nil end
+            for i=#drawables,di+1,-1 do drawables[i]=nil end
         end
         state.active_snapshot,state.drawable_snapshot=active,drawables
     end

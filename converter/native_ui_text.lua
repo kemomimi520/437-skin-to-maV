@@ -90,6 +90,7 @@ function NativeUiText.Bind(module,entry)
         name=entry.handle,fitter_was_enabled=fitterWasEnabled,fitter_present=fitter~=nil,
         bound_static_color=noMotion}
     entry.text_state=item
+    NativeUiText._all_settled=false
     NativeUiText.items[#NativeUiText.items+1]=item
 end
 local function glyphImage(item,index)
@@ -104,10 +105,21 @@ local function glyphImage(item,index)
     item.graphics[index]=image
     return image
 end
-function NativeUiText.Update()
+function NativeUiText.Update(fc)
+    local items=NativeUiText.items
+    if #items==0 then return end
     local U=CS.UnityEngine
-    local time=U.Time;local fc=time and time.frameCount
-    for idx,item in ipairs(NativeUiText.items) do
+    if fc==nil then
+        fc=NativeUiText._fc;NativeUiText._fc=nil
+        if fc==nil then local time=U.Time;fc=time and time.frameCount end
+    end
+    -- Use one poll period. A global fc%20 gate plus an item-specific
+    -- (fc+idx)%20 gate permanently starved every nonmultiple of 20.
+    local period=fc and fc//20
+    if period and NativeUiText._all_settled and NativeUiText._period==period then return end
+    NativeUiText._period=period
+    local allSettled=fc~=nil
+    for _,item in ipairs(items) do
         local sameRealFrame=false
         if fc~=nil and item._prev_fc~=nil then
             if fc~=item._prev_fc then item._real_fc=true
@@ -115,7 +127,7 @@ function NativeUiText.Update()
         end
         if not sameRealFrame then
             local skipText=false
-            if fc~=nil and item._prev_fc~=nil and fc~=item._prev_fc and item.drawn and item.raw_text~='' and (item._polls or 0)>4 and ((fc+idx)%15)~=0 then
+            if fc~=nil and item._prev_fc~=nil and fc~=item._prev_fc and item.drawn and item.raw_text~='' and (item._polls or 0)>4 and item._prev_fc//20==period then
                 skipText=true
             end
             local provider=item.provider
@@ -135,7 +147,7 @@ function NativeUiText.Update()
             end
             local ms=item.motion_state
             local canSkipColor=(item.bound_static_color==true) or (ms~=nil and ms.all_done==true)
-            local skipColor=canSkipColor and skipText and not changedText and item.drawn and item.has_color and ((fc+idx)%30)~=0
+            local skipColor=canSkipColor and skipText and item.drawn and item.has_color
             if not skipColor then
                 local color=provider.color
                 local changedColor=(not item.has_color) or item.cr~=color.r or item.cg~=color.g or item.cb~=color.b or item.ca~=color.a
@@ -169,5 +181,13 @@ function NativeUiText.Update()
             if not skipText and provider.enabled~=false then provider.enabled=false end
             if fc~=nil then item._prev_fc=fc end
         end
+        if allSettled then
+            local ms=item.motion_state
+            local staticCol=(item.bound_static_color==true) or (ms~=nil and ms.all_done==true)
+            if not (item._real_fc and item.drawn and item.has_color and staticCol and (item._polls or 0)>4) then
+                allSettled=false
+            end
+        end
     end
+    NativeUiText._all_settled=allSettled
 end

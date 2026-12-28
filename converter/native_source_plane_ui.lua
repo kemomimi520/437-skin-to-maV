@@ -175,6 +175,7 @@ function NativeSourcePlaneUI.Bind(module,entry)
         handle=entry.handle,
         cfg=cfg,
         transform=module.transform,
+        go=module.transform and module.transform.gameObject,
         numberTransform=numTransform,
         rootImage=img,
         uiCam=uiCam,
@@ -232,15 +233,16 @@ function NativeSourcePlaneUI.Update(pool)
     if not screenH or screenH<=0 then return end
     local screenW=cam.pixelWidth or 0
     local rootT=pool.rootTransform or pool.root.transform
-    local hasTime=U.Time~=nil
+    local T=U.Time
+    local hasTime=T~=nil
+    local fc=T and T.frameCount or 0
     local depth,camVer
     if NativeSourcePart3Mesh and NativeSourcePart3Mesh.EnsureFrameMapper then
         depth,camVer=NativeSourcePart3Mesh.EnsureFrameMapper(cam,rootT)
     else
         depth=cam:WorldToScreenPoint(rootT.position).z;camVer=0
     end
-    for _,item in ipairs(NativeSourcePlaneUI.items) do
-        if item.cg and item.cg.alpha~=0 then item.cg.alpha=0 end
+    for itemIdx,item in ipairs(NativeSourcePlaneUI.items) do
         local cfg=item.cfg
         local fs=item.frame_state
         local ms=item.motion_state
@@ -249,33 +251,44 @@ function NativeSourcePlaneUI.Update(pool)
         local skipItem=false
         if hasTime and item.can_settle and motionDone and item._settled_ok
                 and item._sw==screenW and item._sh==screenH and item._cver==camVer then
-            local g=item.rootImage
-            if (item.is_strip or (g and g.enabled))
-                    and (not item.transform or not item.transform.gameObject or item.transform.gameObject.activeInHierarchy~=false) then
+            local period=(fc+itemIdx)//30
+            if item._check_period==period then
                 skipItem=true
             else
-                item._settled_ok=false
-            end
-        elseif hasTime and fs and motionDone and not fs.static_start and #item.slots==1 then
-            local slot=item.slots[1]
-            if not fs.visible then
-                if not slot.part or slot.part.last_active==false then
+                item._check_period=period
+                if item.cg and item.cg.alpha~=0 then item.cg.alpha=0 end
+                local g=item.rootImage
+                local go=item.go
+                if (item.is_strip or (g and g.enabled))
+                        and (not go or go.activeInHierarchy~=false) then
                     skipItem=true
-                end
-            else
-                local curFrame=fs.drawn or fs.index
-                if slot.part and slot.part.last_active==true and slot._last_fs_frame==curFrame
-                        and item._sw==screenW and item._sh==screenH and item._cver==camVer
-                        and slot.image and slot.image.enabled then
-                    skipItem=true
+                else
+                    item._settled_ok=false
                 end
             end
-        elseif hasTime and cfg.number and ns and motionDone and item._num_ok
-                and item._last_ns_ver==ns.layout_ver
-                and item._sw==screenW and item._sh==screenH and item._cver==camVer then
-            local parent=item.numberTransform or item.transform
-            if parent and parent.childCount==item.last_child_count then
-                skipItem=true
+        else
+            if item.cg and item.cg.alpha~=0 then item.cg.alpha=0 end
+            if hasTime and fs and motionDone and not fs.static_start and #item.slots==1 then
+                local slot=item.slots[1]
+                if not fs.visible then
+                    if not slot.part or slot.part.last_active==false then
+                        skipItem=true
+                    end
+                else
+                    local curFrame=fs.drawn or fs.index
+                    if slot.part and slot.part.last_active==true and slot._last_fs_frame==curFrame
+                            and item._sw==screenW and item._sh==screenH and item._cver==camVer
+                            and slot.image and slot.image.enabled then
+                        skipItem=true
+                    end
+                end
+            elseif hasTime and cfg.number and ns and motionDone and item._num_ok
+                    and item._last_ns_ver==ns.layout_ver
+                    and item._sw==screenW and item._sh==screenH and item._cver==camVer then
+                local parent=item.numberTransform or item.transform
+                if parent and parent.childCount==item.last_child_count then
+                    skipItem=true
+                end
             end
         end
         if not skipItem then

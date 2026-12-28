@@ -52,7 +52,8 @@ local function initNativeFrameDriver(data)
             end
         end
     end)
-    nativeFrameDriver={runtime=runtime,layer=layer,player=player,callback=callback}
+    nativeFrameDriver={runtime=runtime,layer=layer,player=player,callback=callback,
+        heap_step=data.source_visual_pool and type(collectgarbage)=='function' or false}
     layer.onAfterUpdate:AddListener(callback)
     -- Keep the runtime enabled and leave its scheduler intact. The original
     -- notification invokes its OWN OnVarChange action (+78 in this build),
@@ -62,8 +63,22 @@ local function initNativeFrameDriver(data)
         hit_bank_calls=0,hit_bank_found=0,hit_bank_play=0,
         runtime_id=runtime:GetInstanceID(),phase_scope='original-layer-onAfterUpdate'}
 end
-local function beginNativeFrame()
+
+-- A long chart leaves a large set of live note tables in the skin VM.
+-- Waiting for another heapful of transient xLua values can bunch their
+-- finalizers into just a few frames. Advance only this Lua state's existing
+-- incremental collector. Leave its settings and stopped state alone.
+local function stepSkinHeap()
+    if collectgarbage('isrunning') then collectgarbage('step',16) end
+end
+local function beginNativeFrame(fc)
     if not nativeFrameDriver then return end
+    local frame=fc~=nil and fc or CS.UnityEngine.Time.frameCount
+    if nativeFrameDriver.heap_step and frame~=NATIVE_FRAME_DRIVER.last_unity_frame then
+        -- Some clients expose only a subset of the Lua base library.
+        local ok=pcall(stepSkinHeap)
+        if not ok then nativeFrameDriver.heap_step=false end
+    end
     NATIVE_FRAME_DRIVER.calls=NATIVE_FRAME_DRIVER.calls+1
-    NATIVE_FRAME_DRIVER.last_unity_frame=CS.UnityEngine.Time.frameCount
+    NATIVE_FRAME_DRIVER.last_unity_frame=frame
 end

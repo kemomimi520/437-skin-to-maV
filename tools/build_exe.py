@@ -14,6 +14,12 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == '__main__':
+    sys.path.insert(0,str(ROOT))
+
+from converter.output_contract import check_output
+from converter.package_resources import valid_component
+
 DEFAULT_NAME = 'msz转msp（把msz直接拖到上面）'
 DIST_DIR = ROOT / 'dist'
 _HASH_NAME_RE = re.compile(r'^[0-9a-f]{40}\.', re.I)
@@ -117,7 +123,13 @@ def _stage_runtime_data(stage_data: Path) -> None:
 
 
 def build_exe(output_dir: Path = DIST_DIR, name: str = DEFAULT_NAME) -> Path:
+    if not valid_component(name) or name.startswith('-') or not valid_component(f'{name}.exe'):
+        raise ValueError('构建名称必须是合法的单个 Windows 文件名')
+    check_output(output_dir)
+    check_output(tempfile.gettempdir())
     output_dir = output_dir.resolve()
+    target = output_dir / f'{name}.exe'
+    check_output(target)
     output_dir.mkdir(parents=True, exist_ok=True)
     sep = os.pathsep
 
@@ -156,10 +168,13 @@ def build_exe(output_dir: Path = DIST_DIR, name: str = DEFAULT_NAME) -> Path:
         built = out_stage / f'{name}.exe'
         if not built.is_file():
             raise FileNotFoundError(f'PyInstaller did not produce expected executable: {built}')
-        target = output_dir / f'{name}.exe'
-        staged_target = output_dir / f'.{name}.tmp.exe'
+        check_output(target)
+        descriptor, path = tempfile.mkstemp(dir=output_dir, prefix='.msb-build-', suffix='.tmp')
+        os.close(descriptor)
+        staged_target = Path(path)
         try:
             shutil.copy2(built, staged_target)
+            check_output(target)
             os.replace(staged_target, target)
         finally:
             staged_target.unlink(missing_ok=True)

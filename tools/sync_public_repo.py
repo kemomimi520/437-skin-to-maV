@@ -43,10 +43,12 @@ project.local.json
 
 PUBLIC_TEST_FILES = (
     'tests/test_public_smoke.py',
+    'tests/test_export_boundaries.py',
     'tests/test_legacy_note_space.py',
     'tests/test_legacy_sprite_uv.py',
     'tests/test_native_dense_performance.py',
     'tests/test_native_note_images.py',
+    'tests/test_native_package_integrity.py',
     'tests/test_native_toggle.py',
     'tests/test_text_variables.py',
     'tests/test_touch_numeric_context.py',
@@ -142,10 +144,15 @@ def stage_public_tree(stage: Path) -> dict:
     # 4. Curated user-facing docs
     docs_dst = stage / 'docs'
     docs_dst.mkdir(parents=True, exist_ok=True)
-    for doc_name in ('STATUS.md', 'usage.md'):
-        doc_src = ROOT / 'docs' / doc_name
-        if doc_src.is_file():
-            shutil.copy2(doc_src, docs_dst / doc_name)
+    # Local STATUS.md includes private test inputs and deployment evidence.
+    # Only the separately maintained user-facing summary may be published.
+    public_status = ROOT / 'docs/PUBLIC_STATUS.md'
+    if not public_status.is_file():
+        if (ROOT / 'AGENTS.md').exists() or (ROOT / 'analysis').exists():
+            raise FileNotFoundError('Missing docs/PUBLIC_STATUS.md for public export')
+        public_status = ROOT / 'docs/STATUS.md'
+    shutil.copy2(public_status, docs_dst / 'STATUS.md')
+    shutil.copy2(ROOT / 'docs/usage.md', docs_dst / 'usage.md')
 
     # 5. Selected unit tests & public build scripts (keep reverse-engineering internals private)
     for rel in (*PUBLIC_TEST_FILES, *PUBLIC_TOOLS):
@@ -241,7 +248,7 @@ def main():
                 check=True,
             )
         else:
-            notes = (ROOT / 'docs/STATUS.md').read_text(encoding='utf-8') if (ROOT / 'docs/STATUS.md').is_file() else args.message
+            notes = (args.stage.resolve() / 'docs/STATUS.md').read_text(encoding='utf-8')
             subprocess.run(
                 [
                     'gh', 'release', 'create', args.release_tag, str(exe_path),

@@ -14,6 +14,13 @@ import zlib
 from pathlib import Path
 
 
+def compress_font(data, compresslevel=9):
+    """Match the existing Windows font bank across Python and zlib builds."""
+    blob = gzip.compress(data, compresslevel=compresslevel, mtime=0)
+    # The gzip OS byte is included in the font's content-derived filename.
+    return blob if blob[9] == 10 else blob[:9] + b'\x0a' + blob[10:]
+
+
 def externalize_font(font, destination, *, block_limit=256 * 1024):
     """Store exact coverage once as bounded compressed blocks, outside Lua.
 
@@ -35,7 +42,7 @@ def externalize_font(font, destination, *, block_limit=256 * 1024):
     def flush():
         if not pending:
             return
-        encoded = gzip.compress(block, compresslevel=9, mtime=0)
+        encoded = compress_font(block)
         offset = len(payload)
         payload.extend(encoded)
         for code, start, count, metrics in pending:
@@ -57,7 +64,7 @@ def externalize_font(font, destination, *, block_limit=256 * 1024):
         else:
             record.pack_into(index, code * record.size, 0, 0, 0, 0, *metrics)
     flush()
-    encoded_index = gzip.compress(index, compresslevel=9, mtime=0)
+    encoded_index = compress_font(index)
     digest = hashlib.sha256(encoded_index + payload).hexdigest()
     name = 'font-' + digest
     destination = Path(destination)
@@ -112,7 +119,7 @@ class FontGenerator:
         def flush():
             nonlocal emitted
             if not pending:return
-            encoded=gzip.compress(block,compresslevel=9,mtime=0);offset=len(payload)
+            encoded=compress_font(block);offset=len(payload)
             payload.extend(encoded);emitted+=len(outer.compress(encoded))
             for code,start,length,values in pending:
                 record.pack_into(index,code*record.size,offset,len(encoded),start,length,*values)
@@ -140,7 +147,7 @@ class FontGenerator:
             flush();emitted+=len(outer.flush())
         finally:self.library.msb_font_close(face)
         if line_height is None:raise ValueError('原版字体没有可用字形')
-        encoded_index=gzip.compress(index,compresslevel=9,mtime=0)
+        encoded_index=compress_font(index)
         compressor=zlib.compressobj(6,zlib.DEFLATED,-15)
         total=emitted+len(compressor.compress(encoded_index)+compressor.flush())
         name='font-'+hashlib.sha256(encoded_index+payload).hexdigest()
@@ -183,7 +190,7 @@ class FontGenerator:
         block=bytearray();pending=[];payload=bytearray();count=0;line_height=None
         def flush():
             if not pending:return
-            encoded=gzip.compress(block,compresslevel=9,mtime=0);offset=len(payload)
+            encoded=compress_font(block);offset=len(payload)
             payload.extend(encoded)
             for code,start,length,values in pending:
                 record.pack_into(index,code*record.size,offset,len(encoded),start,length,*values)
@@ -213,7 +220,7 @@ class FontGenerator:
             flush()
         finally:self.library.msb_font_close(face)
         if line_height is None:raise ValueError('原版字体没有可用字形')
-        encoded_index=gzip.compress(index,compresslevel=9,mtime=0)
+        encoded_index=compress_font(index)
         name='font-hybrid-'+hashlib.sha256(encoded_index+payload).hexdigest()
         font={'pixel_size':size,'render_scale':self.reference['legacy_render_scale'],
             'logical_height':self.reference['legacy_logical_height'],'line_height':line_height,
@@ -288,7 +295,7 @@ class FontGenerator:
             self.library.msb_font_close(face)
         if line_height is None:
             raise ValueError('原版字体没有可用字形')
-        encoded = gzip.compress(index, compresslevel=9, mtime=0)
+        encoded = compress_font(index)
         index_file = 'font-metrics-' + hashlib.sha256(encoded).hexdigest() + '.gz'
         outline_file = 'font-outline-' + self.reference['font_sha256'] + '.otf'
         result={'pixel_size': size, 'render_scale': self.reference['legacy_render_scale'],
@@ -346,7 +353,7 @@ class FontGenerator:
                         packed[row * width + 1:row * width + 1 + w] = raw[row * w:(row + 1) * w]
                     glyphs[code] = [0, 0, 0, width, h, ox + 1,
                                     (ascender + line_height + descender) * .5 - top - 1, advance]
-                    coverage[code] = base64.b64encode(gzip.compress(packed, compresslevel=6, mtime=0)).decode('ascii')
+                    coverage[code] = base64.b64encode(compress_font(packed, compresslevel=6)).decode('ascii')
                 else:
                     glyphs[code] = [0, 0, 0, 0, 0, 0, 0, advance]
         finally:
@@ -373,7 +380,7 @@ class FontGenerator:
                     glyph[3],glyph[4],glyph[5],glyph[6],glyph[7])
                 packed.extend(image)
             result.update(glyphs={},coverage={},coverage_binary=True,
-                packed_index=base64.b64encode(gzip.compress(index,mtime=0)).decode('ascii'),
+                packed_index=base64.b64encode(compress_font(index)).decode('ascii'),
                 packed_coverage=base64.b64encode(packed).decode('ascii'),
                 packed_record_size=record.size,glyph_count=len(glyphs))
         self.cache[cache_key] = result

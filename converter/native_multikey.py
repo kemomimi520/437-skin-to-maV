@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 
 from .common import lua, skin_class, skin_info_payload
+from .output_contract import check_output
 
 BRANCH_FIELD = 'native_multikey_branches'
 FACTORY_FIELD = 'native_multikey_factories'
@@ -151,11 +152,23 @@ def validate_package(skin, data):
 
 
 def basic_script(data):
-    from .native_key import basic_script as branch_script
+    from .native_key import basic_script as branch_script, _branch_core_key, _branch_optional_features, _compact_lua
     branches = validate_branches(data)
+    feature_unions = {}
+    for branch in branches:
+        ck = _branch_core_key(branch['data'])
+        feats = _branch_optional_features(branch['data'])
+        cur = feature_unions.get(ck)
+        if cur is None:
+            feature_unions[ck] = dict(feats)
+        else:
+            for k, v in feats.items():
+                if v:
+                    cur[k] = True
     factories = []; definitions = []; implementations = {}
     for index, branch in enumerate(branches, 1):
-        script = branch_script(branch['data']).decode('utf-8')
+        ck = _branch_core_key(branch['data'])
+        script = branch_script(branch['data'], _feature_union=feature_unions[ck]).decode('utf-8')
         header, body = script.split('\n', 1)
         constructor = implementations.get(body)
         if constructor is None:
@@ -433,13 +446,24 @@ end
         (not wantAbsent and definition and CS.System.Object.ReferenceEquals(definition,actualDefinition)),
         'Native musicbar definition differs from selected branch')
 '''+dispatcher[index:]
-    for name in CALLBACKS[1:]:
+    emit_callbacks = [n for n in CALLBACKS[1:] if n != 'Update' or any(not b['data'].get('native_frame_driver') for b in branches)]
+    for name in emit_callbacks:
         dispatcher += '\nfunction '+name+'(...) if active and active.'+name+' then return active.'+name+'(...) end end\n'
     # Store data only in the constructors. Selector metadata cannot mutate a
     # different branch's queues, animation state or source visual pool.
     metadata = [{key:copy.deepcopy(value) for key,value in branch.items() if key != 'data'} for branch in branches]
     return ('local BRANCHES='+lua(metadata)+'\nlocal NOTE_GATE='+str(NOTE_GATE)+'\nlocal builders={}\n'+
-            '\n'.join(definitions)+'\n'+'\n'.join(factories)+dispatcher).encode('utf-8')
+            '\n'.join(definitions)+'\n'+'\n'.join(factories)+'\n'+_compact_lua(dispatcher)+'\n').encode('utf-8')
+
+
+def configure_mixed_projection(skin, runtimes):
+    """Allow the tilted viewport, retaining a distinct source plane per branch."""
+    for data in runtimes:
+        plane=((data or {}).get('source_visual_pool') or {}).get('motion',{}).get('legacy_play_plane')
+        if not (plane and plane.get('source_projection') and plane.get('matrix')):
+            raise ValueError('混合直轨和斜轨时每个入口都需要完整的原生投影配置')
+    skin.meta.key.use3_d=True
+    skin.meta.key.lock3_d=False
 
 
 def assemble_native_branches(compiled, package, *, input_name, input_sha256):
@@ -449,10 +473,11 @@ def assemble_native_branches(compiled, package, *, input_name, input_sha256):
     an input report's warnings or claims native/online acceptance.
     """
     from .msz import merge_native_resources, rewrite_message, rewrite_native_ui_handles, rewrite_native_ui_resources
+    check_output(package)
     package = Path(package);package.mkdir()
     combined = skin_class()();branches = [];reports = [];default_rows = []
     candidates={}
-    common3d = None
+    projections = set()
     for row in compiled:
         if len(row) == 4:
             keys, platform, folder, report = row
@@ -471,9 +496,7 @@ def assemble_native_branches(compiled, package, *, input_name, input_sha256):
         default_rows.append((definitions,set(entry.disabled)))
         if len(default_rows)==1:
             combined.meta.CopyFrom(entry.meta)
-            common3d = entry.meta.key.use3_d
-        if entry.meta.key.use3_d != common3d:
-            raise ValueError('原生多入口使用不同 3D 轨道模式，尚未映射')
+        projections.add(entry.meta.key.use3_d)
         renames = merge_native_resources(entry,folder,package)
         if len(default_rows)==1 and combined.meta.cover:
             combined.meta.cover = renames.get(combined.meta.cover, combined.meta.cover)
@@ -522,6 +545,8 @@ def assemble_native_branches(compiled, package, *, input_name, input_sha256):
             branch_report['aspect_tag'] = aspect_tag
         reports.append(branch_report)
     if not branches:raise ValueError('No native source branches to assemble')
+    if len(projections)>1:
+        configure_mixed_projection(combined,[branch['data'] for branch in branches])
     # Default modules lack scene conditions. The only mapped difference is
     # the source musicbar being absent in some branches, with one identical
     # native definition across every enabled branch. Everything else fails.
@@ -579,5 +604,5 @@ def assemble_native_branches(compiled, package, *, input_name, input_sha256):
         'native_render_verified_for_this_package':False,'skin_upload_verified':False,
         'normal_score_submission_verified':False,'issues':[copy.deepcopy(SELECTION_ISSUE)],'entries':reports,
         'info_sha256':hashlib.sha256(binary).hexdigest()}
-    (package/'conversion-report.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8')
+    (package/'conversion-report.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8',newline='\n')
     return package

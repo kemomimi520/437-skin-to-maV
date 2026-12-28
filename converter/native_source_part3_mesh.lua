@@ -71,13 +71,77 @@ local function writeSpriteCropUvs(dst,baseIndex,sprite,crop)
     dst[baseIndex+3]=sampleSpriteUv(c,c3,c2)
 end
 
-local function makeMesh(row,name,material,sortingLayer,sortingOrder,uvs,parent)
+local sharedMatPool={}
+local function acquireSharedMaterial(kind,baseKey,texture,factoryFn)
+    local byBase=sharedMatPool[kind]
+    if not byBase then byBase={};sharedMatPool[kind]=byBase end
+    local bk=baseKey or false
+    local byTex=byBase[bk]
+    if not byTex then byTex={};byBase[bk]=byTex end
+    local tk=texture or false
+    local entry=byTex[tk]
+    if entry and entry.mat and not (entry.mat.Equals and entry.mat:Equals(nil)) then
+        entry.refs=entry.refs+1
+        return entry
+    end
+    local mat=factoryFn()
+    if texture then mat:SetTexture('_MainTex',texture) end
+    entry={mat=mat,refs=1,kind=kind,bk=bk,tk=tk}
+    byTex[tk]=entry
+    return entry
+end
+local function detachSharedMaterial(part,destroyIfZero)
+    if part._plain_mat_entry then
+        local pe=part._plain_mat_entry
+        part._plain_mat_entry=nil
+        part._hw_plain_mat=false
+        pe.refs=pe.refs-1
+        if pe.refs<=0 and destroyIfZero then
+            local byBase=sharedMatPool[pe.kind]
+            local byTex=byBase and byBase[pe.bk]
+            if byTex and byTex[pe.tk]==pe then byTex[pe.tk]=nil end
+            if pe.mat and not (pe.mat.Equals and pe.mat:Equals(nil)) then
+                CS.UnityEngine.Object.Destroy(pe.mat)
+            end
+        end
+    end
+    local entry=part._mat_entry
+    if not entry then return false end
+    part._mat_entry=nil
+    entry.refs=entry.refs-1
+    if entry.refs<=0 and destroyIfZero then
+        local byBase=sharedMatPool[entry.kind]
+        local byTex=byBase and byBase[entry.bk]
+        if byTex and byTex[entry.tk]==entry then byTex[entry.tk]=nil end
+        if entry.mat and not (entry.mat.Equals and entry.mat:Equals(nil)) then
+            CS.UnityEngine.Object.Destroy(entry.mat)
+        end
+    end
+    return true
+end
+function NativeSourcePart3Mesh.ClearMaterialCache()
+    for _,byBase in pairs(sharedMatPool) do
+        for _,byTex in pairs(byBase) do
+            for tk,entry in pairs(byTex) do
+                if entry.refs<=0 then
+                    byTex[tk]=nil
+                    if entry.mat and not (entry.mat.Equals and entry.mat:Equals(nil)) then
+                        CS.UnityEngine.Object.Destroy(entry.mat)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function makeMesh(row,name,material,sortingLayer,sortingOrder,uvs,parent,matEntry)
     local U=CS.UnityEngine
     local object=U.GameObject(name)
-    object.layer=row.object.layer;object.transform:SetParent(parent or row.note.rectNoteRange,false)
-    object.transform.localPosition=U.Vector3(0,0,0)
-    object.transform.localRotation=U.Quaternion.identity
-    object.transform.localScale=U.Vector3(1,1,1)
+    local tr=object.transform
+    object.layer=row.object.layer;tr:SetParent(parent or row.note.rectNoteRange,false)
+    tr.localPosition=U.Vector3(0,0,0)
+    tr.localRotation=U.Quaternion.identity
+    tr.localScale=U.Vector3(1,1,1)
     local filter=object:AddComponent(typeof(U.MeshFilter))
     local renderer=object:AddComponent(typeof(U.MeshRenderer))
     local mesh=U.Mesh();mesh.name=name..'-mesh'
@@ -104,8 +168,9 @@ local function makeMesh(row,name,material,sortingLayer,sortingOrder,uvs,parent)
     mesh.triangles=indices
     mesh.uv=uv
     mesh.colors32=colors
-    local part={object=object,mesh=mesh,renderer=renderer,material=material,
-        texture=nil,vertices=vertices,uvs=uv,colors=colors,indices=indices,uv_dirty=false}
+    local part={object=object,transform=tr,mesh=mesh,renderer=renderer,material=material,_mat_entry=matEntry,
+        texture=matEntry and matEntry.tk or nil,vertices=vertices,uvs=uv,colors=colors,indices=indices,uv_dirty=false,
+        _hw_px=0,_hw_py=0,_hw_sx=1,_hw_sy=1}
     if count==4 then
         local u0,u1,u2,u3=uv[0],uv[1],uv[2],uv[3]
         part.uv0x,part.uv0y,part.uv1x,part.uv1y=u0.x,u0.y,u1.x,u1.y
@@ -158,9 +223,17 @@ local function makeSourceMaterial(source,projective)
     end
     material:SetVector('_WorldOrigin',U.Vector4(0,0,0,0))
     material:SetVector('_WorldDirection',U.Vector4(0,1,0,0))
-    material:SetVector('_RangeFade',U.Vector4(-10001,-10000,10000,10001))
-    material:SetVector('_RangeCutoff',U.Vector4(-10000,10000,0,0))
+    material:SetVector('_RangeFade',U.Vector4(-1000000,-999000,999000,1000000))
+    material:SetVector('_RangeCutoff',U.Vector4(-1000000,1000000,0,0))
     return material
+end
+
+local function acquirePartMaterial(source,projective,texture)
+    local kind=projective and 'proj' or 'plain'
+    local baseKey=projective and false or (source and source.sharedMaterial or false)
+    return acquireSharedMaterial(kind,baseKey,texture,function()
+        return makeSourceMaterial(source,projective)
+    end)
 end
 
 local function resizeQuads(part,count)
@@ -195,22 +268,27 @@ local function cachePartUvs(part)
     end
 end
 
-local function bindTexture(state,source,uvs)
+local function bindTexture(state,source,uvs,uvKeySprite,uvKeyCrop,uvKeyFactory)
     local sprite=source.sprite
     assert(sprite,'Projected Part3 source renderer has no Sprite')
     local sourceMaterial=source.sharedMaterial
-    if state.sourceMaterial and not state.sourceMaterial:Equals(sourceMaterial) then
-        if state.material and not state.material:Equals(nil) then CS.UnityEngine.Object.Destroy(state.material) end
-        state.material=makeSourceMaterial(source,state.projective)
-        state.renderer.sharedMaterial=state.material
-        state.texture=nil
-    end
-    state.sourceMaterial=source.sharedMaterial
     local texture=sprite.texture
-    if state.texture~=texture then state.material:SetTexture('_MainTex',texture);state.texture=texture end
-    assert(#uvs==state.uvs.Length,'Reused source body has a different topology')
-    for i=0,#uvs-1 do state.uvs[i]=uvs[i+1] end
-    cachePartUvs(state)
+    local matDiff=state.texture~=texture or (state.sourceMaterial and sourceMaterial and not state.sourceMaterial:Equals(sourceMaterial))
+    if matDiff or not state._mat_entry then
+        detachSharedMaterial(state,false)
+        local entry=acquirePartMaterial(source,state.projective,texture)
+        state._mat_entry=entry
+        state.material=entry.mat
+        state.renderer.sharedMaterial=entry.mat
+        state.texture=texture
+    end
+    state.sourceMaterial=sourceMaterial
+    local uvSkip=(uvs==nil)
+    if not uvSkip then
+        assert(#uvs==state.uvs.Length,'Reused source body has a different topology')
+        for i=0,#uvs-1 do state.uvs[i]=uvs[i+1] end
+        cachePartUvs(state)
+    end
     if state.clipped_mesh then
         state.mesh:Clear()
         state.mesh.vertices=state.vertices
@@ -218,12 +296,23 @@ local function bindTexture(state,source,uvs)
         state.mesh.colors32=state.colors
         state.clipped_mesh=false
         state.cr=nil;state.raw_r=nil
+        uvSkip=false
     end
-    state.mesh.uv=state.uvs
-    state.uv_dirty=false
-    state.renderer.sortingLayerID=source.sortingLayerID
-    state.renderer.sortingOrder=source.sortingOrder
-    state.renderer.enabled=true
+    if state._hw_plain_mat and not matDiff then
+        state.renderer.sharedMaterial=state.material
+        state._hw_plain_mat=false
+    end
+    if not uvSkip then
+        state.mesh.uv=state.uvs
+        state.uv_dirty=false
+        if uvKeySprite~=nil then
+            state._uv_sprite=uvKeySprite;state._uv_crop=uvKeyCrop;state._uv_factory=uvKeyFactory
+        end
+    end
+    local lid,ord=source.sortingLayerID,source.sortingOrder
+    if state.slid~=lid then state.renderer.sortingLayerID=lid;state.slid=lid end
+    if state.sord~=ord then state.renderer.sortingOrder=ord;state.sord=ord end
+    if state.last_ren_enabled~=true then state.renderer.enabled=true;state.last_ren_enabled=true end
 end
 
 local function sourceSpriteUvs(sprite,crop)
@@ -275,10 +364,10 @@ local function bodySpriteUvs(source,recipe)
     return values
 end
 
-local function boundSource(row,source,file)
-    if source.sprite or not NativeSourceSprite or not file then return source end
+local function boundSource(row,source,file,preferImported)
+    if (source.sprite and not preferImported) or not NativeSourceSprite or not file then return source end
     local sprite=NativeSourceSprite(file)
-    if not sprite then return source end
+    if not sprite or source.sprite==sprite then return source end
     -- Keep the native renderer's sorting/material domain while replacing only
     -- its absent Sprite with the imported old skin asset.
     local bs=row._bs;if not bs then bs={};row._bs=bs end
@@ -297,8 +386,10 @@ local function headBinding(row,recipe,hasTail)
     -- slot.  The source-owned head Mesh can switch to that already-loaded
     -- native Sprite whenever the chart has another note at the same start
     -- offset; no gameplay carrier or judge state is replaced.
-    if row.chord and recipe.chord_head_uv and row.note.head and row.note.head.sprite then
-        return row.note.head,recipe.chord_head_uv,true,recipe.chord_head_trim
+    if row.chord and recipe.chord_head_uv then
+        local alternate=boundSource(row,row.note.head,recipe.chord_head_file,true)
+        assert(alternate.sprite,'Projected chord head Sprite missing')
+        return alternate,recipe.chord_head_uv,true,recipe.chord_head_trim
     end
     local file=hasTail and recipe.head_file or recipe.tap_head_file
     return boundSource(row,row.note.overlap,file),hasTail and recipe.head_uv or recipe.tap_head_uv,false,hasTail and recipe.head_trim or recipe.tap_head_trim
@@ -317,12 +408,15 @@ local function newState(row,recipe,projectionRoot)
     local U=CS.UnityEngine
     local bodySource=boundSource(row,row.note.body,recipe.body_file)
     local projective=(recipe.factory or 'part3')=='part3'
-    local bodyMaterial=makeSourceMaterial(bodySource,projective)
+    local bodySprite=assert(bodySource.sprite,'Projected Part3 body Sprite missing')
+    local matEntry=acquirePartMaterial(bodySource,projective,bodySprite.texture)
     local bodyUvs=bodySpriteUvs(bodySource,recipe)
-    local body=makeMesh(row,'legacy-source-part3-body',bodyMaterial,
+    local body=makeMesh(row,'legacy-source-part3-body',matEntry.mat,
         bodySource.sortingLayerID,bodySource.sortingOrder,bodyUvs,
-        recipe.legacy_projected and projectionRoot or nil)
+        recipe.legacy_projected and projectionRoot or nil,matEntry)
     body.projective=projective
+    body.sourceMaterial=bodySource.sharedMaterial
+    body._uv_sprite=bodySprite;body._uv_crop=recipe.body_uv;body._uv_factory=recipe.factory or 'part3'
     if projective then body.weightedUvs=uv4List(4) end
     return {factory=recipe.factory or 'part3',body=body,object=body.object,mesh=body.mesh,renderer=body.renderer,
         material=body.material,texture=body.texture,vertices=body.vertices,uvs=body.uvs,
@@ -332,43 +426,48 @@ local function newState(row,recipe,projectionRoot)
 end
 
 local function createOrBindProjectedRow(row,recipe,state,hasTail,projectionRoot)
-    local U=CS.UnityEngine
     local headSource,headCrop=headBinding(row,recipe,hasTail)
     local headSprite=assert(headSource.sprite,'Projected source head Sprite missing')
     if not state.head then
-        state.head=makeMesh(row,'legacy-source-part3-head',U.Material(headSource.sharedMaterial),
-            headSource.sortingLayerID,headSource.sortingOrder,nil,projectionRoot)
+        local entry=acquirePartMaterial(headSource,false,headSprite.texture)
+        state.head=makeMesh(row,'legacy-source-part3-head',entry.mat,
+            headSource.sortingLayerID,headSource.sortingOrder,nil,projectionRoot,entry)
+        state.head.sourceMaterial=headSource.sharedMaterial
     end
-    bindTexture(state.head,headSource,sourceSpriteUvs(headSprite,headCrop))
+    local headUvs
+    if state.head.clipped_mesh or state.head._uv_sprite~=headSprite or state.head._uv_crop~=headCrop then
+        headUvs=sourceSpriteUvs(headSprite,headCrop)
+    end
+    bindTexture(state.head,headSource,headUvs,headSprite,headCrop,'head')
     headSource.enabled=false
     -- The alternate slot is only a texture provider for the owned Mesh. Keep
     -- both original head renderers masked so a chord cannot draw twice.
     row.note.overlap.enabled=false
-    if recipe.chord_head_uv then row.note.head.enabled=false end
+    if recipe.chord_head_uv or recipe.legacy_projected then row.note.head.enabled=false end
     if recipe.legacy_projected and row.note.tail then row.note.tail.enabled=false end
     row.meshSortedBase=nil
 
     local tailSource=boundSource(row,row.note.rearOverlap,recipe.tail_file)
     if hasTail then
-        -- A 437 hold always has a selected tail resource (tex3, or tex5
-        -- through the factory fallback).  Letting a missing maV Sprite fall
-        -- back to the native rearOverlap renderer silently drops the owned
-        -- Part3 tail and produces a skin that appears to load while being
-        -- visually incomplete.  Keep this a hard admission error so the
-        -- converter/runtime can fix the resource binding instead of hiding
-        -- the mismatch.
         assert(tailSource.sprite,'Projected Part3 hold tail Sprite missing')
         if not state.tail then
-            state.tail=makeMesh(row,'legacy-source-part3-tail',U.Material(tailSource.sharedMaterial),
-                tailSource.sortingLayerID,tailSource.sortingOrder,nil,projectionRoot)
+            local entry=acquirePartMaterial(tailSource,false,tailSource.sprite.texture)
+            state.tail=makeMesh(row,'legacy-source-part3-tail',entry.mat,
+                tailSource.sortingLayerID,tailSource.sortingOrder,nil,projectionRoot,entry)
+            state.tail.sourceMaterial=tailSource.sharedMaterial
         end
-        bindTexture(state.tail,tailSource,sourceSpriteUvs(tailSource.sprite,recipe.tail_uv))
+        local tailUvs
+        if state.tail.clipped_mesh or state.tail._uv_sprite~=tailSource.sprite or state.tail._uv_crop~=recipe.tail_uv then
+            tailUvs=sourceSpriteUvs(tailSource.sprite,recipe.tail_uv)
+        end
+        bindTexture(state.tail,tailSource,tailUvs,tailSource.sprite,recipe.tail_uv,'tail')
         tailSource.enabled=false
     else
         tailSource.enabled=state.saved.rearOverlap
         if state.tail then
             state.tail.draw_visible=false
-            state.tail.renderer.enabled=false;state.tail.object:SetActive(false)
+            if state.tail.last_ren_enabled~=false then state.tail.renderer.enabled=false;state.tail.last_ren_enabled=false end
+            if state.tail.last_active~=false then state.tail.object:SetActive(false);state.tail.last_active=false end
         end
     end
 end
@@ -410,25 +509,36 @@ function NativeSourcePart3Mesh.Ensure(row,recipe,hasTail,projectionRoot)
             part.object.transform.localPosition=U.Vector3(0,0,0)
             part.object.transform.localRotation=U.Quaternion.identity
             part.object.transform.localScale=U.Vector3(1,1,1)
+            part._hw_parent=nil;part._hw_px=0;part._hw_py=0;part._hw_sx=1;part._hw_sy=1;part._hw_rot=0
         end
     end
     if oldProjectionRoot and not oldProjectionRoot:Equals(nil) then U.Object.Destroy(oldProjectionRoot) end
     local bodySource=boundSource(row,row.note.body,recipe.body_file)
-    local bodyUvs=bodySpriteUvs(bodySource,recipe)
+    local bodySprite=bodySource.sprite
+    local bodyUvs
     if recipe.factory=='tile3' then
         bodyUvs={}
         for i=0,state.body.uvs.Length-1 do bodyUvs[#bodyUvs+1]=state.body.uvs[i] end
-    elseif recipe.factory=='scale3part3' and #bodyUvs~=state.body.uvs.Length then
-        resizeQuads(state.body,#bodyUvs)
-        state.vertices,state.uvs,state.colors,state.indices=state.body.vertices,state.body.uvs,
-            state.body.colors,state.body.indices
+    elseif recipe.factory=='scale3part3' then
+        bodyUvs=bodySpriteUvs(bodySource,recipe)
+        if #bodyUvs~=state.body.uvs.Length then
+            resizeQuads(state.body,#bodyUvs)
+            state.vertices,state.uvs,state.colors,state.indices=state.body.vertices,state.body.uvs,
+                state.body.colors,state.body.indices
+        end
+    else
+        if state.body.clipped_mesh or state.body._uv_sprite~=bodySprite or state.body._uv_crop~=recipe.body_uv or state.body._uv_factory~=factory then
+            bodyUvs=bodySpriteUvs(bodySource,recipe)
+        end
     end
-    bindTexture(state.body,bodySource,bodyUvs)
+    bindTexture(state.body,bodySource,bodyUvs,bodySprite,recipe.body_uv,factory)
+    state.material=state.body.material;state.texture=state.body.texture
     bodySource.enabled=false
     createOrBindProjectedRow(row,recipe,state,hasTail,meshParent)
     state.ensured_carrier=row.carrier;state.ensured_recipe=recipe;state.ensured_tail=hasTail
     state.ensured_chord=row.chord;state.ensured_root=projectionRoot;state.ensured_proj=recipe.legacy_projected
     state.ensured_body_sprite=row.note.body.sprite
+    state.fast_head_ver=nil;state.fast_head_hold=nil
     state._last_mver=nil;state._last_hr=nil;state._last_tr=nil;state._last_vis=nil;state._last_hold=nil
     row.part3Mesh=state
     return state
@@ -895,10 +1005,19 @@ end
 
 function NativeSourcePart3Mesh.Displacement(noteCamera,projectionRoot,rect,legacyPlane,dx720,dy720,row)
     local mapper=cachedMapper(noteCamera,projectionRoot,rect,nil,row)
+    local dc=mapper._disp_cache
+    if not dc then dc={};mapper._disp_cache=dc end
+    local byPlane=dc[legacyPlane]
+    if not byPlane then byPlane={};dc[legacyPlane]=byPlane end
+    local key=tostring(dx720)..'|'..tostring(dy720)
+    local cached=byPlane[key]
+    if cached then return cached[1],cached[2],cached[3] end
     local pm=NativeSourceGeometry.ProjectMapped or projectMapped
     local x0,y0,z0=pm({0,0},legacyPlane,mapper)
     local x1,y1,z1=pm({dx720,dy720},legacyPlane,mapper)
-    return x1-x0,y1-y0,z1-z0
+    local dx,dy,dz=x1-x0,y1-y0,z1-z0
+    byPlane[key]={dx,dy,dz}
+    return dx,dy,dz
 end
 
 function NativeSourcePart3Mesh.UpdateRigid(row,recipe,hasTail,dx,dy,dz)
@@ -906,27 +1025,29 @@ function NativeSourcePart3Mesh.UpdateRigid(row,recipe,hasTail,dx,dy,dz)
     if not (state and state.projectionRoot) then return false end
     local tz=dz or 0
     if state.last_pos_x~=dx or state.last_pos_y~=dy or state.last_pos_z~=tz then
-        state.projectionRoot.transform.localPosition=CS.UnityEngine.Vector3(dx,dy,tz)
+        local tr=state.projRootTransform or state.projectionRoot.transform
+        tr.localPosition=CS.UnityEngine.Vector3(dx,dy,tz)
         state.last_pos_x=dx;state.last_pos_y=dy;state.last_pos_z=tz
     end
     local vis=row.visible~=false
     local bodyVis=vis and hasTail
     state.body.draw_visible=bodyVis
     setPartActive(state.body,bodyVis)
-    if bodyVis then applyPartStyle(state.body,row.note.body) end
+    local needStyle=(row.slot_ver==nil) or (row.rigid_style_ver~=row.slot_ver) or (row.rigid_tail~=hasTail)
+    if bodyVis and needStyle then applyPartStyle(state.body,row.note.body) end
     if state.head then
         state.head.draw_visible=vis
         setPartActive(state.head,vis)
-        if vis then
-            local headSource=headBinding(row,recipe,hasTail)
-            applyPartStyle(state.head,headSource)
+        if vis and needStyle then
+            local headSource,_,isChordHead=headBinding(row,recipe,hasTail)
+            applyPartStyle(state.head,headSource,isChordHead and row.note.overlap or nil)
         end
     end
     if state.tail then
         if hasTail then
             state.tail.draw_visible=vis
             setPartActive(state.tail,vis)
-            if vis then
+            if vis and needStyle then
                 local tailSource=boundSource(row,row.note.rearOverlap,recipe.tail_file)
                 applyPartStyle(state.tail,tailSource)
             end
@@ -979,6 +1100,17 @@ end
 function NativeSourcePart3Mesh.UpdateProjectedFast(row,recipe,isHold,headRatio,tailRatio,legacyPlane,noteCamera,projectionRoot)
     local ready=row.fast_ready_ver~=nil and row.fast_ready_ver==row.slot_ver and row.part3Mesh~=nil
     local state=ready and row.part3Mesh or NativeSourcePart3Mesh.Ensure(row,recipe,isHold,projectionRoot)
+    if state.body and state.body._hw_plain_mat then
+        state.body.renderer.sharedMaterial=state.body.material
+        state.body._hw_plain_mat=false
+    end
+    if state.body and state.body._hw_parent~=nil then
+        local U=CS.UnityEngine
+        local btr=state.body.transform or state.body.object.transform
+        btr:SetParent(state.projRootTransform or state.projectionRoot.transform,false)
+        btr.localPosition=U.Vector3(0,0,0);btr.localRotation=U.Quaternion.identity;btr.localScale=U.Vector3(1,1,1)
+        state.body._hw_parent=nil;state.body._hw_px=0;state.body._hw_py=0;state.body._hw_sx=1;state.body._hw_sy=1;state.body._hw_rot=0
+    end
     if state.projectionRoot then resetProjectionOffset(state) end
     local vis=row.visible~=false
     local bodyVis=vis and isHold
@@ -1023,7 +1155,7 @@ function NativeSourcePart3Mesh.UpdateProjectedFast(row,recipe,isHold,headRatio,t
     local dxSpan,dySpan=geom.dx,geom.dy
     local hx=f(f(dxSpan*headRatio)+ex)
     local hy=f(f(dySpan*headRatio)+ey)
-    local fixedHead=isHold and recipe.head_size or recipe.tap_head_size or recipe.head_size
+    local fixedHead=row.chord and recipe.chord_head_size or isHold and recipe.head_size or recipe.tap_head_size or recipe.head_size
     local hw,hh=part3RectSize(recipe,headRatio,fixedHead)
     local ax,ay,c,s=geom.ax,geom.ay,geom.c,geom.s
     local ox,oy=f((.5-ax)*hw),f((.5-ay)*hh)
@@ -1033,8 +1165,8 @@ function NativeSourcePart3Mesh.UpdateProjectedFast(row,recipe,isHold,headRatio,t
     if ready then
         headSource,headSort,headTrim=state.fast_head_src,state.fast_head_sort,state.fast_head_trim
     else
-        local isChordHead
-        headSource,isChordHead,_,headTrim=headBinding(row,recipe,isHold)
+        local _,isChordHead
+        headSource,_,isChordHead,headTrim=headBinding(row,recipe,isHold)
         headSort=isChordHead and row.note.overlap or nil
         state.fast_head_src,state.fast_head_sort,state.fast_head_trim=headSource,headSort,headTrim
     end
@@ -1142,11 +1274,16 @@ function NativeSourcePart3Mesh.Update(row,recipe,geometry,unit,legacyPlane,noteC
     local screenRoot=recipe.legacy_projected and state.projectionRoot.transform or nil
     local meshParent=recipe.legacy_projected and screenRoot or rect
     assert(meshParent,'Projected source geometry requires the stable Key layer root')
-    if state.object.transform.parent~=meshParent then
+    if state.body and state.body._hw_plain_mat then
+        state.body.renderer.sharedMaterial=state.body.material
+        state.body._hw_plain_mat=false
+    end
+    if state.object.transform.parent~=meshParent or state.body._hw_parent~=nil then
         state.object.transform:SetParent(meshParent,false)
         state.object.transform.localPosition=U.Vector3(0,0,0)
         state.object.transform.localRotation=U.Quaternion.identity
         state.object.transform.localScale=U.Vector3(1,1,1)
+        state.body._hw_parent=nil;state.body._hw_px=0;state.body._hw_py=0;state.body._hw_sx=1;state.body._hw_sy=1;state.body._hw_rot=0
     end
     if state.projectionRoot then resetProjectionOffset(state) end
     state.body.draw_visible=row.visible~=false and geometry.has_tail
@@ -1160,7 +1297,7 @@ function NativeSourcePart3Mesh.Update(row,recipe,geometry,unit,legacyPlane,noteC
             local weights=state.body.projective and NativeSourceGeometry.BodyUvWeights(geometry.vertices) or nil
             submitProjectedPart(state.body,row.note.body,geometry.vertices,legacyPlane,mapper,weights)
         end
-        local headSource,isChordHead,_,headTrim=headBinding(row,recipe,geometry.has_tail)
+        local headSource,_,isChordHead,headTrim=headBinding(row,recipe,geometry.has_tail)
         local tailSource=boundSource(row,row.note.rearOverlap,recipe.tail_file)
         updateProjectedPart(row,state,'head',headSource,trimQuadPoints(geometry.head_vertices,headTrim),
             legacyPlane,mapper,row.visible,isChordHead and row.note.overlap or nil)
@@ -1209,7 +1346,9 @@ end
 
 local function disposePart(part)
     if not part then return end
-    if part.material and not part.material:Equals(nil) then CS.UnityEngine.Object.Destroy(part.material) end
+    if not detachSharedMaterial(part,true) then
+        if part.material and not part.material:Equals(nil) then CS.UnityEngine.Object.Destroy(part.material) end
+    end
     if part.mesh and not part.mesh:Equals(nil) then CS.UnityEngine.Object.Destroy(part.mesh) end
     if part.object and not part.object:Equals(nil) then CS.UnityEngine.Object.Destroy(part.object) end
 end
@@ -1226,6 +1365,16 @@ local function makeAdditiveMaterial(base)
     pcall(function() m:SetColor('_Color',U.Color(1,1,1,1)) end)
     if m.EnableKeyword then pcall(function() m:EnableKeyword('BLEND_ADDITIVE') end) end
     return m
+end
+local function acquireQuadMaterial(additiveMaterial,texture)
+    if additiveMaterial then
+        return acquireSharedMaterial('add',additiveMaterial,texture,function()
+            return makeAdditiveMaterial(additiveMaterial)
+        end)
+    end
+    return acquireSharedMaterial('proj',false,texture,function()
+        return makeSourceMaterial({sharedMaterial=nil},true)
+    end)
 end
 local function subdividePlaneQuad(points,uvs,nx,ny)
     local pBL,pBR,pTL,pTR=points[1],points[2],points[3],points[4]
@@ -1272,26 +1421,24 @@ function NativeSourcePart3Mesh.EnsureFrameMapper(camera,root)
 end
 
 function NativeSourcePart3Mesh.NewSprite(root,name,sprite,order,additiveMaterial)
-    local U=CS.UnityEngine
-    local source={sharedMaterial=nil}
-    local material=additiveMaterial and makeAdditiveMaterial(additiveMaterial) or makeSourceMaterial(source,true)
-    local part=makeMesh({object=root},name,material,0,order,sourceSpriteUvs(sprite),root.transform)
+    local entry=acquireQuadMaterial(additiveMaterial,sprite.texture)
+    local part=makeMesh({object=root},name,entry.mat,0,order,sourceSpriteUvs(sprite),root.transform,entry)
     part.renderer.sortingLayerName='Notes'
-    part.material:SetTexture('_MainTex',sprite.texture)
     part.currentSprite=sprite
+    part.currentTexture=sprite.texture
     part.additive=additiveMaterial~=nil
+    part._add_base=additiveMaterial
     part.weightedUvs=uv4List(4)
     cachePartUvs(part)
     return part
 end
 function NativeSourcePart3Mesh.NewRaw(root,name,texture,uvRect,order,additiveMaterial)
-    local source={sharedMaterial=nil}
-    local material=additiveMaterial and makeAdditiveMaterial(additiveMaterial) or makeSourceMaterial(source,true)
-    local part=makeMesh({object=root},name,material,0,order,rawRectUvs(uvRect),root.transform)
+    local entry=acquireQuadMaterial(additiveMaterial,texture)
+    local part=makeMesh({object=root},name,entry.mat,0,order,rawRectUvs(uvRect),root.transform,entry)
     part.renderer.sortingLayerName='Notes'
-    part.material:SetTexture('_MainTex',texture)
     part.currentTexture=texture
     part.additive=additiveMaterial~=nil
+    part._add_base=additiveMaterial
     part.weightedUvs=uv4List(4)
     if uvRect then
         part._rx,part._ry,part._rw,part._rh=uvRect.x,uvRect.y,uvRect.width,uvRect.height
@@ -1302,7 +1449,16 @@ end
 function NativeSourcePart3Mesh.SetSprite(part,sprite)
     if not sprite or part.currentSprite==sprite then return end
     part.currentSprite=sprite
-    part.material:SetTexture('_MainTex',sprite.texture)
+    local tex=sprite.texture
+    if part.currentTexture~=tex then
+        detachSharedMaterial(part,false)
+        local entry=acquireQuadMaterial(part._add_base,tex)
+        part._mat_entry=entry
+        part.material=entry.mat
+        part.renderer.sharedMaterial=entry.mat
+        part.currentTexture=tex
+        part.texture=tex
+    end
     local uvs=sourceSpriteUvs(sprite)
     for i=1,4 do part.uvs[i-1]=uvs[i] end
     cachePartUvs(part)
@@ -1310,8 +1466,13 @@ function NativeSourcePart3Mesh.SetSprite(part,sprite)
 end
 function NativeSourcePart3Mesh.SetRaw(part,texture,uvRect)
     if texture and part.currentTexture~=texture then
+        detachSharedMaterial(part,false)
+        local entry=acquireQuadMaterial(part._add_base,texture)
+        part._mat_entry=entry
+        part.material=entry.mat
+        part.renderer.sharedMaterial=entry.mat
         part.currentTexture=texture
-        part.material:SetTexture('_MainTex',texture)
+        part.texture=texture
     end
     if uvRect then
         local rx,ry,rw,rh=uvRect.x,uvRect.y,uvRect.width,uvRect.height
@@ -1416,6 +1577,868 @@ local function resolveClippedUvList(part,buf,U)
     end
     return list
 end
+local cachedV3,cachedV4,cachedQId,cachedQEuler,cachedHwBounds
+local function hwV3()
+    if not cachedV3 then cachedV3=CS.UnityEngine.Vector3 end
+    return cachedV3
+end
+local function hwV4()
+    if not cachedV4 then cachedV4=CS.UnityEngine.Vector4 end
+    return cachedV4
+end
+local function hwEnsureHugeBounds(part)
+    if part._hw_bounds_set then return end
+    local U=CS.UnityEngine
+    if U and U.Bounds then
+        if not cachedHwBounds then
+            local V3=hwV3()
+            cachedHwBounds=U.Bounds(V3(0,0,0),V3(1e5,1e5,1e5))
+        end
+        part.mesh.bounds=cachedHwBounds
+        part._hw_bounds_set=true
+    else
+        part.mesh:RecalculateBounds()
+    end
+end
+local function ensureHwPlane(camera,plane,root,fc)
+    if not (camera and plane and plane.matrix and plane.source_projection) then return nil end
+    local T,P=plane.matrix,plane.source_projection
+    if #T~=16 or #P~=16 then return nil end
+    local hw=NativeSourcePart3Mesh._hw_plane
+    if hw then
+        if hw.verified and hw.cam==camera and hw.plane==plane then
+            local frame=fc
+            if frame==nil then local U=CS.UnityEngine;local time=U and U.Time;frame=time and time.frameCount end
+            if frame~=nil and hw.frame==frame then return hw end
+            if hw.p1==P[1] and hw.p6==P[6] and hw.t1==T[1] and hw.t6==T[6] and hw.t7==T[7] then
+                if frame~=nil and hw.check_frame~=nil and (frame-hw.check_frame)>=0 and (frame-hw.check_frame)<60 then
+                    hw.frame=frame
+                    return hw
+                end
+                if hw.go and not (hw.go.Equals and hw.go:Equals(nil)) then
+                    local W,H=camera.pixelWidth,camera.pixelHeight
+                    if hw.w==W and hw.h==H then
+                        hw.frame=frame;hw.check_frame=frame
+                        return hw
+                    end
+                end
+            end
+        elseif hw.failed and hw.cam==camera and hw.plane==plane and hw.w==camera.pixelWidth and hw.h==camera.pixelHeight and hw.p1==P[1] then
+            return nil
+        end
+    end
+    local U=CS.UnityEngine
+    if not (U and U.GameObject and U.Vector3 and U.Quaternion and U.Quaternion.Euler) then return nil end
+    if not (NativeSourceGeometry and NativeSourceGeometry.ProjectLegacy==baseProjLegacy
+            and NativeSourceGeometry.TryProjectLegacy==baseTryProjLegacy
+            and NativeSourceGeometry.ScreenToWorld==baseScreenToWorld
+            and NativeSourceGeometry.ProjectMapped==baseProjMapped
+            and NativeSourceGeometry.TryProjectMapped==baseTryMapped) then
+        return nil
+    end
+    local frame=fc
+    if frame==nil then local time=U.Time;frame=time and time.frameCount end
+    if not (camera.projectionMatrix~=nil and camera.nearClipPlane~=nil and camera.farClipPlane~=nil
+            and camera.transform~=nil and camera.pixelRect~=nil and camera.WorldToScreenPoint~=nil) then
+        return nil
+    end
+    local W,H=camera.pixelWidth,camera.pixelHeight
+    if not (W and H and W>0 and H>0) then return nil end
+    local vp=camera.pixelRect
+    local Q=camera.projectionMatrix
+    local near,far=camera.nearClipPlane,camera.farClipPlane
+    if not (vp and Q and near and far and near>0 and far>near) then return nil end
+    local isPersp=math.abs(Q.m30)<1e-6 and math.abs(Q.m31)<1e-6 and Q.m32<-0.999 and math.abs(Q.m33)<1e-6
+        and math.abs(Q.m03)<1e-5 and math.abs(Q.m13)<1e-5
+    local isOrtho=math.abs(Q.m30)<1e-6 and math.abs(Q.m31)<1e-6 and math.abs(Q.m32)<1e-6 and math.abs(Q.m33-1)<1e-5
+    local okGeom=math.abs(vp.x)<0.01 and math.abs(vp.y)<0.01
+        and math.abs(vp.width-W)<0.01 and math.abs(vp.height-H)<0.01
+        and (isPersp or isOrtho)
+        and math.abs(Q.m01)<1e-6 and math.abs(Q.m10)<1e-6
+        and math.abs(Q.m02)<1e-5 and math.abs(Q.m12)<1e-5
+        and Q.m00>1e-6 and Q.m11>1e-6
+    local s=(plane.logical_height or 600)/720
+    local ax=s*(P[1]*T[1]+P[5]*T[2]+P[9]*T[3]+P[13]*T[4])
+    local bx=s*(P[1]*T[5]+P[5]*T[6]+P[9]*T[7]+P[13]*T[8])
+    local cx0=  P[1]*T[13]+P[5]*T[14]+P[9]*T[15]+P[13]*T[16]
+    local ay=s*(P[2]*T[1]+P[6]*T[2]+P[10]*T[3]+P[14]*T[4])
+    local by=s*(P[2]*T[5]+P[6]*T[6]+P[10]*T[7]+P[14]*T[8])
+    local cy0=  P[2]*T[13]+P[6]*T[14]+P[10]*T[15]+P[14]*T[16]
+    local mw0=s*(P[4]*T[1]+P[8]*T[2]+P[12]*T[3]+P[16]*T[4])
+    local mw1=s*(P[4]*T[5]+P[8]*T[6]+P[12]*T[7]+P[16]*T[8])
+    local mw2=   P[4]*T[13]+P[8]*T[14]+P[12]*T[15]+P[16]*T[16]
+    if not (okGeom and math.abs(bx)<1e-6 and math.abs(ay)<1e-6 and math.abs(mw0)<1e-6
+            and ax>0 and by>0 and mw2>0 and (isPersp or math.abs(mw1)<1e-7)) then
+        NativeSourcePart3Mesh._hw_plane={failed=true,cam=camera,plane=plane,w=W,h=H,p1=P[1]}
+        return nil
+    end
+    local lambda,ox,oy,oz,ux,sy,rx
+    if isOrtho then
+        local depth=root and root.position and camera:WorldToScreenPoint(root.position).z or ((near+far)*0.1)
+        if depth<=near*1.05 or depth>=far*0.95 then depth=math.min(far*0.5,math.max(near*2,10)) end
+        lambda=1/mw2
+        ox=(cx0*lambda-Q.m03)/Q.m00
+        oy=(cy0*lambda-Q.m13)/Q.m11
+        oz=depth
+        ux=(ax*lambda)/Q.m00
+        sy=(by*lambda)/Q.m11
+        rx=0
+    else
+        if math.abs(mw1)<1e-7 then
+            local depth=root and root.position and camera:WorldToScreenPoint(root.position).z or ((near+far)*0.1)
+            if depth<=near*1.05 or depth>=far*0.95 then depth=math.min(far*0.5,math.max(near*2,10)) end
+            lambda=depth/mw2
+        else
+            local nearW=(plane.clip_depth and plane.clip_depth.near_w) or 1e-4
+            local farW=(plane.clip_depth and plane.clip_depth.far_w) or (mw2+math.abs(mw1)*2000)
+            local visMinW=(plane.clip_depth and plane.clip_depth.visible_w_min) or nearW
+            local topW=mw2+math.max(0,mw1*1800)
+            lambda=near/nearW
+            if math.max(farW,topW)*lambda>far*0.95 then
+                lambda=(near*1.001)/visMinW
+                if topW*lambda>far*0.95 then
+                    NativeSourcePart3Mesh._hw_plane={failed=true,cam=camera,plane=plane,w=W,h=H,p1=P[1]}
+                    return nil
+                end
+            end
+        end
+        ox=lambda*cx0/Q.m00
+        oy=lambda*cy0/Q.m11
+        oz=lambda*mw2
+        ux=lambda*ax/Q.m00
+        local vy=lambda*by/Q.m11
+        local vz=lambda*mw1
+        sy=math.sqrt(vy*vy+vz*vz)
+        rx=math.atan(vz,vy)*(180/math.pi)
+    end
+    local go=hw and hw.go
+    local reusedGo=go~=nil and not (go.Equals and go:Equals(nil))
+    if not reusedGo then
+        go=U.GameObject('legacy-hw-plane')
+        local layer=root and root.gameObject and root.gameObject.layer or 0
+        go.layer=layer
+        go.transform:SetParent(camera.transform,false)
+    end
+    local tr=go.transform
+    tr.localPosition=U.Vector3(ox,oy,oz)
+    tr.localRotation=U.Quaternion.Euler(rx,0,0)
+    tr.localScale=U.Vector3(ux,sy,1)
+    local verified=false
+    local okVer=pcall(function()
+        local testPts={{200,100},{600,100},{400,500}}
+        for i=1,3 do
+            local px,py=testPts[i][1],testPts[i][2]
+            local ex,ey=NativeSourceGeometry.ProjectLegacyXY(px,py,plane,W,H)
+            local world=tr:TransformPoint(U.Vector3(px,py,0))
+            local sp=camera:WorldToScreenPoint(world)
+            local topY=H-sp.y
+            if not (sp.z>near and sp.z<far and math.abs(sp.x-ex)<0.05 and math.abs(topY-ey)<0.05) then
+                return
+            end
+        end
+        verified=true
+    end)
+    if not (okVer and verified) then
+        if not reusedGo and go and not (go.Equals and go:Equals(nil)) then U.Object.Destroy(go) end
+        NativeSourcePart3Mesh._hw_plane={failed=true,cam=camera,plane=plane,w=W,h=H,p1=P[1]}
+        return nil
+    end
+    if hw and hw.lane_planes then
+        for _,lp in pairs(hw.lane_planes) do
+            if lp.go and not (lp.go.Equals and lp.go:Equals(nil)) then U.Object.Destroy(lp.go) end
+        end
+    end
+    if not hw or not hw.verified then
+        hw={go=go,tr=tr,groups={},has_groups=false,ver=0}
+    end
+    hw.cam=camera;hw.plane=plane;hw.w=W;hw.h=H;hw.frame=frame;hw.check_frame=frame
+    hw.p1=P[1];hw.p6=P[6];hw.t1=T[1];hw.t6=T[6];hw.t7=T[7]
+    hw.near=near;hw.far=far;hw.q00=Q.m00;hw.q11=Q.m11
+    hw.ax=ax;hw.cx0=cx0;hw.by=by;hw.cy0=cy0;hw.mw1=mw1;hw.mw2=mw2;hw.lambda=lambda;hw.is_ortho=isOrtho
+    hw.lane_planes={}
+    hw.groups_by_recipe={}
+    hw.verified=true;hw.failed=false;hw.ver=(hw.ver or 0)+1
+    NativeSourcePart3Mesh._hw_plane=hw
+    return hw
+end
+
+function NativeSourcePart3Mesh.EnsureHwPlane(camera,plane,root,fc)
+    return ensureHwPlane(camera,plane,root,fc)
+end
+
+function NativeSourcePart3Mesh.ClearHwPlane()
+    local hw=NativeSourcePart3Mesh._hw_plane
+    if hw and hw.lane_planes then
+        for _,lp in pairs(hw.lane_planes) do
+            if lp.go and not (lp.go.Equals and lp.go:Equals(nil)) then
+                CS.UnityEngine.Object.Destroy(lp.go)
+            end
+        end
+    end
+    if hw and hw.go and not (hw.go.Equals and hw.go:Equals(nil)) then
+        CS.UnityEngine.Object.Destroy(hw.go)
+    end
+    NativeSourcePart3Mesh._hw_plane=nil
+    cachedV3=nil;cachedV4=nil;cachedQId=nil;cachedQEuler=nil;cachedHwBounds=nil
+end
+
+local function ensureHwGroup(hw,dx,dy,current,distance,recipe)
+    local byRec=hw.groups_by_recipe
+    if recipe and byRec then
+        local g=byRec[recipe]
+        if g and g.dx==dx and g.dy==dy then return g end
+    end
+    local key=(recipe and recipe._hw_gkey_dx==dx and recipe._hw_gkey_dy==dy and recipe._hw_gkey)
+    if not key then
+        key=tostring(dx)..'|'..tostring(dy)
+        if recipe then recipe._hw_gkey=key;recipe._hw_gkey_dx=dx;recipe._hw_gkey_dy=dy end
+    end
+    local group=hw.groups[key]
+    if not group then
+        local U=CS.UnityEngine
+        local go=U.GameObject('legacy-hw-group-'..key)
+        go.layer=hw.go.layer
+        local tr=go.transform
+        tr:SetParent(hw.tr,false)
+        tr.localPosition=U.Vector3(0,0,0)
+        tr.localRotation=U.Quaternion.identity
+        tr.localScale=U.Vector3(1,1,1)
+        group={go=go,tr=tr,dx=dx,dy=dy,originY=current,dist=distance,epoch=1,lx=0,ly=0}
+        hw.groups[key]=group
+        hw.has_groups=true
+    end
+    if recipe and byRec then byRec[recipe]=group end
+    return group
+end
+
+function NativeSourcePart3Mesh.UpdateHwGroups(hw,current,distance)
+    if not (hw and hw.verified and hw.has_groups) then return end
+    local V3=hwV3()
+    for _,group in pairs(hw.groups) do
+        if group.dist~=distance or math.abs(current-group.originY)>distance*16 then
+            group.originY=current;group.dist=distance;group.epoch=group.epoch+1
+            if group.lx~=0 or group.ly~=0 then
+                local v=group._v3_pos
+                if not v then v=V3(0,0,0);group._v3_pos=v else v.x=0;v.y=0 end
+                group.tr.localPosition=v
+                group.lx=0;group.ly=0
+            end
+        else
+            local t=-(current-group.originY)/distance
+            local lx,ly=group.dx*t,group.dy*t
+            if group.lx~=lx or group.ly~=ly then
+                local v=group._v3_pos
+                if not v then v=V3(lx,ly,0);group._v3_pos=v
+                else
+                    if group.lx~=lx then v.x=lx end
+                    if group.ly~=ly then v.y=ly end
+                end
+                group.tr.localPosition=v
+                group.lx=lx;group.ly=ly
+            end
+        end
+    end
+end
+
+local function ensureHwLanePlane(hw,recipe)
+    if not (hw and hw.verified and not hw.is_ortho and hw.lane_planes and recipe
+            and recipe.body_axis==1 and recipe.anchor==4 and (recipe.rotate or 0)==0) then
+        return nil
+    end
+    local ex,sx,ey,sy=recipe.end_x,recipe.start_x,recipe.end_y,recipe.start_y
+    if not (ex and sx and ey and sy) then return nil end
+    local ls,le=recipe.legacy_size_start,recipe.legacy_size_end
+    local w0,w1
+    if ls and le and ls[1] and le[1] then
+        w0,w1=ls[1],le[1]
+    else
+        w0=(recipe.head_size and recipe.head_size[1]) or 0
+        w1=w0
+    end
+    local lp=hw.lane_planes[recipe]
+    if lp and lp.sx==sx and lp.ex==ex and lp.sy==sy and lp.ey==ey and lp.w0==w0 and lp.w1==w1 then
+        return lp.verified and lp or nil
+    end
+    local U=CS.UnityEngine
+    if lp and lp.go and not (lp.go.Equals and lp.go:Equals(nil)) then
+        U.Object.Destroy(lp.go)
+    end
+    if not (w0>1e-4 and w1>1e-4) then
+        hw.lane_planes[recipe]={failed=true,sx=sx,ex=ex,sy=sy,ey=ey,w0=w0,w1=w1}
+        return nil
+    end
+    local dx,dy=sx-ex,sy-ey
+    local alpha=(w1-w0)/w0
+    local ax,cx0,by,cy0,mw1,mw2=hw.ax,hw.cx0,hw.by,hw.cy0,hw.mw1,hw.mw2
+    local q00,q11,near,far=hw.q00,hw.q11,hw.near,hw.far
+    local c0x,c0y,c0w=cx0+ax*ex,cy0+by*ey,mw2+mw1*ey
+    local d1x,d1y,d1w=ax*dx-alpha*c0x,by*dy-alpha*c0y,mw1*dy-alpha*c0w
+    local c1w=mw2+mw1*sy
+    local denom1=1+alpha
+    if denom1<=0.05 or c0w<=0 or c1w<=0 then
+        hw.lane_planes[recipe]={failed=true,sx=sx,ex=ex,sy=sy,ey=ey,w0=w0,w1=w1}
+        return nil
+    end
+    local c1wt=c1w/denom1
+    local lam=hw.lambda
+    local maxCw=math.max(c0w,c1wt)
+    local minCw=math.min(c0w,c1wt)
+    if maxCw*lam>far*0.85 then lam=(far*0.6)/maxCw end
+    if minCw*lam<=near*1.1 or maxCw*lam>=far*0.95 then
+        hw.lane_planes[recipe]={failed=true,sx=sx,ex=ex,sy=sy,ey=ey,w0=w0,w1=w1}
+        return nil
+    end
+    local ox,oy,oz=lam*c0x/q00,lam*c0y/q11,lam*c0w
+    local ux=lam*ax*w0/q00
+    local vx,vy,vz=lam*d1x/q00,lam*d1y/q11,lam*d1w
+    local syL=math.sqrt(vy*vy+vz*vz)
+    if ux<=1e-6 or syL<=1e-6 then
+        hw.lane_planes[recipe]={failed=true,sx=sx,ex=ex,sy=sy,ey=ey,w0=w0,w1=w1}
+        return nil
+    end
+    local rx=math.atan(vz,vy)*(180/math.pi)
+    local aa,bb,ab=ux*ux,vx*vx+syL*syL,ux*vx
+    local phi=0.5*math.atan(2*ab,aa-bb)
+    local disc=math.sqrt((aa-bb)*(aa-bb)+4*ab*ab)
+    local s1=math.sqrt(0.5*(aa+bb+disc))
+    local s2=(ux*syL)/s1
+    local cp,sp=math.cos(phi),math.sin(phi)
+    local theta=math.atan(syL*sp/s1,(ux*cp+vx*sp)/s1)
+    local degOut=theta*(180/math.pi)
+    local degIn=-phi*(180/math.pi)
+    local V3=hwV3()
+    if not cachedQId then cachedQId=U.Quaternion.identity;cachedQEuler=U.Quaternion.Euler end
+    local layer=hw.go.layer
+    local goBase=U.GameObject('legacy-hw-lane');goBase.layer=layer
+    local trBase=goBase.transform
+    trBase:SetParent(hw.cam.transform,false)
+    trBase.localPosition=V3(ox,oy,oz)
+    trBase.localRotation=cachedQEuler(rx,0,0)
+    trBase.localScale=V3(1,1,1)
+    local goOut=U.GameObject('legacy-hw-lane-out');goOut.layer=layer
+    local trOut=goOut.transform
+    trOut:SetParent(trBase,false)
+    trOut.localPosition=V3(0,0,0)
+    trOut.localRotation=cachedQEuler(0,0,degOut)
+    trOut.localScale=V3(1,1,1)
+    local goScale=U.GameObject('legacy-hw-lane-scale');goScale.layer=layer
+    local trScale=goScale.transform
+    trScale:SetParent(trOut,false)
+    trScale.localPosition=V3(0,0,0)
+    trScale.localRotation=cachedQId
+    trScale.localScale=V3(s1,s2,1)
+    local goIn=U.GameObject('legacy-hw-lane-in');goIn.layer=layer
+    local trIn=goIn.transform
+    trIn:SetParent(trScale,false)
+    trIn.localPosition=V3(0,0,0)
+    trIn.localRotation=cachedQEuler(0,0,degIn)
+    trIn.localScale=V3(1,1,1)
+    local verified=false
+    local dw=w1-w0
+    local W,H=hw.w,hw.h
+    local okVer=pcall(function()
+        local testPts={{-0.5,0},{0.5,0},{-0.5,0.8},{0.5,0.8}}
+        for i=1,4 do
+            local u,r=testPts[i][1],testPts[i][2]
+            local t=r/(1+alpha*r)
+            local px=ex+dx*r+u*(w0+dw*r)
+            local py=ey+dy*r
+            local exS,eyS=NativeSourceGeometry.ProjectLegacyXY(px,py,hw.plane,W,H)
+            local world=trIn:TransformPoint(V3(u,t,0))
+            local sp2=hw.cam:WorldToScreenPoint(world)
+            local topY=H-sp2.y
+            if not (sp2.z>near and sp2.z<far and math.abs(sp2.x-exS)<0.05 and math.abs(topY-eyS)<0.05) then
+                return
+            end
+        end
+        verified=true
+    end)
+    if not (okVer and verified) then
+        if goBase and not (goBase.Equals and goBase:Equals(nil)) then U.Object.Destroy(goBase) end
+        hw.lane_planes[recipe]={failed=true,sx=sx,ex=ex,sy=sy,ey=ey,w0=w0,w1=w1}
+        return nil
+    end
+    lp={verified=true,go=goBase,tr=trIn,sx=sx,ex=ex,sy=sy,ey=ey,w0=w0,w1=w1,
+        alpha=alpha,oz=oz,vz=vz,zMin=near*1.05,zMax=far*0.95}
+    hw.lane_planes[recipe]=lp
+    return lp
+end
+
+local function hwEnsureUnitBodyQuad(part,flipX)
+    local mode=flipX and 'unit_flip' or 'unit'
+    if part._hw_mode==mode and not part.clipped_mesh then return end
+    local V3=hwV3()
+    local verts=part.vertices
+    if flipX then
+        verts[0]=V3(0.5,0,0)
+        verts[1]=V3(-0.5,0,0)
+        verts[2]=V3(0.5,1,0)
+        verts[3]=V3(-0.5,1,0)
+    else
+        verts[0]=V3(-0.5,0,0)
+        verts[1]=V3(0.5,0,0)
+        verts[2]=V3(-0.5,1,0)
+        verts[3]=V3(0.5,1,0)
+    end
+    if part.clipped_mesh then restoreUnclippedMesh(part)
+    else part.mesh.vertices=verts end
+    hwEnsureHugeBounds(part)
+    part._hw_mode=mode
+    part._hw_qkey=nil
+end
+
+local function hwEnsureCenteredQuad(part,w,h,rotate,trim,bakeSize)
+    local t0=trim and trim[1] or 0;local t1=trim and trim[2] or 0
+    local t2=trim and trim[3] or 1;local t3=trim and trim[4] or 1
+    local V3=hwV3()
+    local tr=part.transform or part.object.transform
+    if bakeSize then
+        if not (part._hw_mode=='baked_center' and not part.clipped_mesh
+                and part._hw_bw==w and part._hw_bh==h
+                and part._hw_t0==t0 and part._hw_t1==t1 and part._hw_t2==t2 and part._hw_t3==t3) then
+            local verts=part.vertices
+            local x0,x1=(t0-0.5)*w,(t2-0.5)*w
+            local y0,y1=(t1-0.5)*h,(t3-0.5)*h
+            verts[0]=V3(x0,y1,0)
+            verts[1]=V3(x1,y1,0)
+            verts[2]=V3(x0,y0,0)
+            verts[3]=V3(x1,y0,0)
+            if part.clipped_mesh then restoreUnclippedMesh(part)
+            else part.mesh.vertices=verts end
+            if part.uv_dirty then part.mesh.uv=part.uvs;part.uv_dirty=false end
+            hwEnsureHugeBounds(part)
+            part._hw_mode='baked_center'
+            part._hw_bw=w;part._hw_bh=h
+            part._hw_t0=t0;part._hw_t1=t1;part._hw_t2=t2;part._hw_t3=t3
+        end
+        if part._hw_sx~=1 or part._hw_sy~=1 then
+            local sv=part._v3_scale
+            if not sv then sv=V3(1,1,1);part._v3_scale=sv
+            else sv.x=1;sv.y=1 end
+            tr.localScale=sv
+            part._hw_sx=1;part._hw_sy=1
+        end
+    else
+        if not (part._hw_mode=='unit_center' and not part.clipped_mesh
+                and part._hw_t0==t0 and part._hw_t1==t1 and part._hw_t2==t2 and part._hw_t3==t3) then
+            local verts=part.vertices
+            verts[0]=V3(t0-0.5,t3-0.5,0)
+            verts[1]=V3(t2-0.5,t3-0.5,0)
+            verts[2]=V3(t0-0.5,t1-0.5,0)
+            verts[3]=V3(t2-0.5,t1-0.5,0)
+            if part.clipped_mesh then restoreUnclippedMesh(part)
+            else part.mesh.vertices=verts end
+            if part.uv_dirty then part.mesh.uv=part.uvs;part.uv_dirty=false end
+            hwEnsureHugeBounds(part)
+            part._hw_mode='unit_center'
+            part._hw_t0=t0;part._hw_t1=t1;part._hw_t2=t2;part._hw_t3=t3
+        end
+        if part._hw_sx~=w or part._hw_sy~=h then
+            local sv=part._v3_scale
+            if not sv then
+                sv=V3(w,h,1);part._v3_scale=sv
+            else
+                if part._hw_sx~=w then sv.x=w end
+                if part._hw_sy~=h then sv.y=h end
+            end
+            tr.localScale=sv
+            part._hw_sx=w;part._hw_sy=h
+        end
+    end
+    local rot=rotate or 0
+    if (part._hw_rot or 0)~=rot then
+        if not cachedQId then cachedQId=CS.UnityEngine.Quaternion.identity;cachedQEuler=CS.UnityEngine.Quaternion.Euler end
+        tr.localRotation=(rot==0) and cachedQId or cachedQEuler(0,0,-rot)
+        part._hw_rot=rot
+    end
+end
+
+local function hwSyncBodyWeightedUv(part,hq,tq)
+    if not part.projective then
+        if part.uv_dirty then part.mesh.uv=part.uvs;part.uv_dirty=false end
+        return
+    end
+    local uver=part.uv_ver or 0
+    if hq==1 and tq==1 and part.sourceMaterial~=nil then
+        if not part._hw_plain_mat then
+            local pe=part._plain_mat_entry
+            if not pe or pe.tk~=part.texture or pe.bk~=part.sourceMaterial then
+                if pe then
+                    pe.refs=pe.refs-1
+                    part._plain_mat_entry=nil
+                end
+                pe=acquirePartMaterial({sharedMaterial=part.sourceMaterial},false,part.texture)
+                part._plain_mat_entry=pe
+            end
+            part.renderer.sharedMaterial=pe.mat
+            part._hw_plain_mat=true
+        end
+        if part.uv_dirty or part._hw_wuv_used then
+            part.mesh.uv=part.uvs
+            part.uv_dirty=false
+            part._hw_wuv_used=false
+        end
+        part._hw_wuv_ver=uver;part._hw_hq=1;part._hw_tq=1
+        return
+    end
+    if part._hw_plain_mat then
+        part.renderer.sharedMaterial=part.material
+        part._hw_plain_mat=false
+    end
+    if part._hw_wuv_ver==uver and part._hw_hq~=nil and part._hw_tq~=nil
+            and math.abs(part._hw_hq-hq)<2e-4 and math.abs(part._hw_tq-tq)<2e-4 then
+        return
+    end
+    local wuv=part.weightedUvs
+    local V4=hwV4()
+    if wuv.Count==4 and part.uv0x~=nil then
+        local w0,w1,w2,w3=part._v4_w0,part._v4_w1,part._v4_w2,part._v4_w3
+        if not w0 then
+            w0=V4(part.uv0x*hq,part.uv0y*hq,0,hq);w1=V4(part.uv1x*hq,part.uv1y*hq,0,hq)
+            w2=V4(part.uv2x*tq,part.uv2y*tq,0,tq);w3=V4(part.uv3x*tq,part.uv3y*tq,0,tq)
+            part._v4_w0,part._v4_w1,part._v4_w2,part._v4_w3=w0,w1,w2,w3
+        else
+            w0.x=part.uv0x*hq;w0.y=part.uv0y*hq;w0.w=hq
+            w1.x=part.uv1x*hq;w1.y=part.uv1y*hq;w1.w=hq
+            w2.x=part.uv2x*tq;w2.y=part.uv2y*tq;w2.w=tq
+            w3.x=part.uv3x*tq;w3.y=part.uv3y*tq;w3.w=tq
+        end
+        wuv[0]=w0;wuv[1]=w1;wuv[2]=w2;wuv[3]=w3
+    else
+        wuv:Clear()
+        local uv0,uv1,uv2,uv3=part.uvs[0],part.uvs[1],part.uvs[2],part.uvs[3]
+        wuv:Add(V4(uv0.x*hq,uv0.y*hq,0,hq))
+        wuv:Add(V4(uv1.x*hq,uv1.y*hq,0,hq))
+        wuv:Add(V4(uv2.x*tq,uv2.y*tq,0,tq))
+        wuv:Add(V4(uv3.x*tq,uv3.y*tq,0,tq))
+    end
+    part.mesh:SetUVs(0,wuv)
+    part._hw_wuv_used=true
+    part._hw_wuv_ver=uver;part._hw_hq=hq;part._hw_tq=tq
+end
+
+local function hwSetPartPos(part,x,y)
+    if part._hw_px~=x or part._hw_py~=y then
+        local tr=part.transform or part.object.transform
+        local pv=part._v3_pos
+        if not pv then
+            pv=hwV3()(x,y,0);part._v3_pos=pv
+        else
+            if part._hw_px~=x then pv.x=x end
+            if part._hw_py~=y then pv.y=y end
+        end
+        tr.localPosition=pv
+        part._hw_px=x;part._hw_py=y
+    end
+end
+
+local function hwSetPartScale(part,sx,sy)
+    if part._hw_sx~=sx or part._hw_sy~=sy then
+        local tr=part.transform or part.object.transform
+        local sv=part._v3_scale
+        if not sv then
+            sv=hwV3()(sx,sy,1);part._v3_scale=sv
+        else
+            if part._hw_sx~=sx then sv.x=sx end
+            if part._hw_sy~=sy then sv.y=sy end
+        end
+        tr.localScale=sv
+        part._hw_sx=sx;part._hw_sy=sy
+    end
+end
+
+local function hwPlacePart3(row,state,recipe,isHold,headRatio,tailRatio,needStyle,hw,canRigid)
+    if not needStyle and state._hw_last_hr==headRatio and state._hw_last_tr==tailRatio
+            and state._hw_last_hold==isHold and state._hw_last_ver==row.slot_ver then
+        return
+    end
+    local f=scale3float
+    local sx,ex,sy,ey=recipe.start_x,recipe.end_x,recipe.start_y,recipe.end_y
+    local geom=recipe._geom
+    local anchor,rotate=recipe.anchor,recipe.rotate
+    if not geom or geom.anchor~=anchor or geom.rotate~=rotate
+            or geom.sx~=sx or geom.ex~=ex or geom.sy~=sy or geom.ey~=ey then
+        local r=f(-rotate*math.pi/180)
+        geom={anchor=anchor,rotate=rotate,sx=sx,ex=ex,sy=sy,ey=ey,
+            dx=f(sx-ex),dy=f(sy-ey),
+            ax=(anchor%3)*.5,ay=1-math.floor(anchor/3)*.5,
+            centered=(anchor==4),
+            c=f(math.cos(r)),s=f(math.sin(r))}
+        recipe._geom=geom
+    end
+    local dxSpan,dySpan=geom.dx,geom.dy
+    local hx=f(f(dxSpan*headRatio)+ex)
+    local hy=f(f(dySpan*headRatio)+ey)
+    local fixedHead=row.chord and recipe.chord_head_size or isHold and recipe.head_size or recipe.tap_head_size or recipe.head_size
+    local hwW,hwH=part3RectSize(recipe,headRatio,fixedHead)
+    local hcx,hcy
+    if geom.centered then
+        hcx,hcy=hx,hy
+    else
+        local ox,oy=f((.5-geom.ax)*hwW),f((.5-geom.ay)*hwH)
+        hcx,hcy=f(hx+ox*geom.c-oy*geom.s),f(hy+ox*geom.s+oy*geom.c)
+    end
+    local headSource,headSort,headTrim
+    if state.fast_head_ver==row.slot_ver and state.fast_head_hold==isHold then
+        headSource,headSort,headTrim=state.fast_head_src,state.fast_head_sort,state.fast_head_trim
+    else
+        local _,isChordHead
+        headSource,_,isChordHead,headTrim=headBinding(row,recipe,isHold)
+        headSort=isChordHead and row.note.overlap or nil
+        state.fast_head_src,state.fast_head_sort,state.fast_head_trim=headSource,headSort,headTrim
+        state.fast_head_ver=row.slot_ver;state.fast_head_hold=isHold
+    end
+    local head=state.head
+    if head then
+        head.draw_visible=true
+        if head.last_active~=true then setPartActive(head,true) end
+        hwEnsureCenteredQuad(head,hwW,hwH,rotate,headTrim,canRigid)
+        hwSetPartPos(head,hcx,hcy)
+        if needStyle then applyPartStyle(head,headSource,headSort) end
+    end
+    if isHold then
+        local tx=f(f(dxSpan*tailRatio)+ex)
+        local ty=f(f(dySpan*tailRatio)+ey)
+        local tw,th=part3RectSize(recipe,tailRatio,recipe.tail_size or recipe.head_size)
+        local tcx,tcy
+        if geom.centered then
+            tcx,tcy=tx,ty
+        else
+            local tox,toy=f((.5-geom.ax)*tw),f((.5-geom.ay)*th)
+            tcx,tcy=f(tx+tox*geom.c-toy*geom.s),f(ty+tox*geom.s+toy*geom.c)
+        end
+        local dx,dy=f(tcx-hcx),f(tcy-hcy)
+        local axis=recipe.body_axis
+        local body=state.body
+        body.draw_visible=true
+        if body.last_active~=true then setPartActive(body,true) end
+        if math.abs(dx)<1e-5 and math.abs(hwW-tw)<1e-5 and axis~=2 then
+            if body._hw_parent~=nil then
+                if not cachedQId then cachedQId=CS.UnityEngine.Quaternion.identity;cachedQEuler=CS.UnityEngine.Quaternion.Euler end
+                local btr=body.transform or body.object.transform
+                btr:SetParent(state.projRootTransform or state.projectionRoot.transform,false)
+                btr.localRotation=cachedQId
+                body._hw_parent=nil;body._hw_px=nil;body._hw_py=nil;body._hw_sx=nil;body._hw_sy=nil
+            end
+            local negX=(axis==1 or (axis==0 and dy<0))
+            hwEnsureUnitBodyQuad(body,negX)
+            hwSyncBodyWeightedUv(body,1,1)
+            hwSetPartPos(body,hcx,hcy)
+            hwSetPartScale(body,hwW,dy)
+        else
+            local lp=(not canRigid and body.projective and axis==1 and geom.centered and (rotate or 0)==0 and hw)
+                and ensureHwLanePlane(hw,recipe) or nil
+            local usedLanePlane=false
+            if lp then
+                local dH=1+lp.alpha*headRatio
+                local dT=1+lp.alpha*tailRatio
+                if dH>0.05 and dT>0.05 then
+                    local tH=headRatio/dH
+                    local tT=tailRatio/dT
+                    local zH=lp.oz+lp.vz*tH
+                    local zT=lp.oz+lp.vz*tT
+                    if zH>lp.zMin and zH<lp.zMax and zT>lp.zMin and zT<lp.zMax then
+                        if body._hw_parent~=lp.tr then
+                            if not cachedQId then cachedQId=CS.UnityEngine.Quaternion.identity;cachedQEuler=CS.UnityEngine.Quaternion.Euler end
+                            local btr=body.transform or body.object.transform
+                            btr:SetParent(lp.tr,false)
+                            btr.localRotation=cachedQId
+                            body._hw_parent=lp.tr;body._hw_px=nil;body._hw_py=nil;body._hw_sx=nil;body._hw_sy=nil
+                        end
+                        hwEnsureUnitBodyQuad(body,true)
+                        hwSyncBodyWeightedUv(body,1,1)
+                        hwSetPartPos(body,0,tH)
+                        hwSetPartScale(body,1,tT-tH)
+                        usedLanePlane=true
+                    end
+                end
+            end
+            if not usedLanePlane then
+            if body._hw_parent~=nil then
+                if not cachedQId then cachedQId=CS.UnityEngine.Quaternion.identity;cachedQEuler=CS.UnityEngine.Quaternion.Euler end
+                local btr=body.transform or body.object.transform
+                btr:SetParent(state.projRootTransform or state.projectionRoot.transform,false)
+                btr.localRotation=cachedQId
+                body._hw_parent=nil;body._hw_px=nil;body._hw_py=nil;body._hw_sx=nil;body._hw_sy=nil
+            end
+            local nx,ny,headEdge,tailEdge
+            if axis==1 then
+                nx,ny,headEdge,tailEdge=-1,0,hwW,tw
+            elseif axis==2 then
+                nx,ny,headEdge,tailEdge=0,-1,hwH,th
+            else
+                local length=math.sqrt(dx*dx+dy*dy)
+                if length>0 then nx,ny=f(dy/length),f(-dx/length) else nx,ny=0,-1 end
+                headEdge,tailEdge=hwW,tw
+            end
+            local bx0,by0,bx1,by1,bx2,by2,bx3,by3
+            if axis==1 then
+                local hh,th2=f(headEdge*.5),f(tailEdge*.5)
+                bx0,by0=f(hcx+hh),hcy
+                bx1,by1=f(hcx-hh),hcy
+                bx2,by2=f(tcx+th2),tcy
+                bx3,by3=f(tcx-th2),tcy
+            else
+                bx0,by0=f(hcx-nx*headEdge*.5),f(hcy-ny*headEdge*.5)
+                bx1,by1=f(hcx+nx*headEdge*.5),f(hcy+ny*headEdge*.5)
+                bx2,by2=f(tcx-nx*tailEdge*.5),f(tcy-ny*tailEdge*.5)
+                bx3,by3=f(tcx+nx*tailEdge*.5),f(tcy+ny*tailEdge*.5)
+            end
+            local hq,tq=1,1
+            if body.projective then
+                local hl,tl
+                if axis==1 or axis==2 then
+                    hl,tl=headEdge<0 and -headEdge or headEdge,tailEdge<0 and -tailEdge or tailEdge
+                else
+                    local lx1,ly1=f(bx0-bx1),f(by0-by1)
+                    hl=f(math.sqrt(f(f(lx1*lx1)+f(ly1*ly1))))
+                    local lx2,ly2=f(bx2-bx3),f(by2-by3)
+                    tl=f(math.sqrt(f(f(lx2*lx2)+f(ly2*ly2))))
+                end
+                if hl<=tl and tl>0 then hq=f(hl/tl)
+                elseif hl>0 then tq=f(tl/hl) end
+            end
+            hwSetPartPos(body,0,0);hwSetPartScale(body,1,1)
+            local verts=body.vertices
+            local b0,b1,b2,b3=body._v3_b0,body._v3_b1,body._v3_b2,body._v3_b3
+            if not b0 then
+                local V3=hwV3()
+                b0=V3(bx0,by0,0);b1=V3(bx1,by1,0);b2=V3(bx2,by2,0);b3=V3(bx3,by3,0)
+                body._v3_b0,body._v3_b1,body._v3_b2,body._v3_b3=b0,b1,b2,b3
+            else
+                b0.x=bx0;b0.y=by0;b1.x=bx1;b1.y=by1
+                b2.x=bx2;b2.y=by2;b3.x=bx3;b3.y=by3
+            end
+            verts[0]=b0;verts[1]=b1;verts[2]=b2;verts[3]=b3
+            if body.clipped_mesh then restoreUnclippedMesh(body)
+            else body.mesh.vertices=verts end
+            hwSyncBodyWeightedUv(body,hq,tq)
+            hwEnsureHugeBounds(body)
+            body._hw_mode='raw'
+            end
+        end
+        if needStyle then applyPartStyle(body,row.note.body) end
+        local tail=state.tail
+        if tail then
+            local tailSource
+            if state.fast_tail_ver==row.slot_ver then
+                tailSource=state.fast_tail_src
+            else
+                tailSource=boundSource(row,row.note.rearOverlap,recipe.tail_file)
+                state.fast_tail_src=tailSource;state.fast_tail_ver=row.slot_ver
+            end
+            tail.draw_visible=true
+            if tail.last_active~=true then setPartActive(tail,true) end
+            hwEnsureCenteredQuad(tail,tw,th,rotate,recipe.tail_trim,canRigid)
+            hwSetPartPos(tail,tcx,tcy)
+            if needStyle then applyPartStyle(tail,tailSource) end
+        end
+    else
+        state.body.draw_visible=false
+        if state.body.last_active~=false then setPartActive(state.body,false) end
+        if state.tail then
+            state.tail.draw_visible=false
+            if state.tail.last_active~=false then setPartActive(state.tail,false) end
+        end
+    end
+    state._hw_last_hr=headRatio;state._hw_last_tr=tailRatio
+    state._hw_last_hold=isHold;state._hw_last_ver=row.slot_ver
+end
+
+function NativeSourcePart3Mesh.UpdateHwNote(row,recipe,n,isHold,headRatio,tailRatio,hidden,canRigid,srcHeadY,current,distance,plane,camera,root,hwPre)
+    local hw=hwPre or ensureHwPlane(camera,plane,root)
+    if not hw then return false end
+    local ready=row.fast_ready_ver~=nil and row.fast_ready_ver==row.slot_ver and row.part3Mesh~=nil
+    local state=ready and row.part3Mesh or NativeSourcePart3Mesh.Ensure(row,recipe,isHold,hw.tr)
+    local vis=row.visible~=false and not hidden
+    if not vis then
+        state.body.draw_visible=false;if state.body.last_active~=false then setPartActive(state.body,false) end
+        if state.head then state.head.draw_visible=false;if state.head.last_active~=false then setPartActive(state.head,false) end end
+        if state.tail then state.tail.draw_visible=false;if state.tail.last_active~=false then setPartActive(state.tail,false) end end
+        state._hw_last_hr=nil
+        row.hwRigid=nil
+        row.hwTapFast=nil
+        return true
+    end
+    local V3=hwV3()
+    local ptr=state.projRootTransform or state.projectionRoot.transform
+    if canRigid then
+        local f=scale3float
+        local dxSpan=f(recipe.start_x-recipe.end_x)
+        local dySpan=f(recipe.start_y-recipe.end_y)
+        local group=ensureHwGroup(hw,dxSpan,dySpan,current,distance,recipe)
+        local hr=row.hwRigid
+        if hr and hr.group==group and hr.epoch==group.epoch and hr.carrier==row.carrier
+                and hr.recipe==recipe and hr.dist==distance and hr.chord==row.chord
+                and hr.has_tail==isHold and hr.slot_ver==row.slot_ver and hr.src_head==srcHeadY then
+            return true
+        end
+        if state._hw_parent~=group.tr then
+            if not cachedQId then cachedQId=CS.UnityEngine.Quaternion.identity;cachedQEuler=CS.UnityEngine.Quaternion.Euler end
+            ptr:SetParent(group.tr,false)
+            ptr.localPosition=V3(0,0,0)
+            ptr.localRotation=cachedQId
+            ptr.localScale=V3(1,1,1)
+            state._hw_parent=group.tr
+            state.last_pos_x=0;state.last_pos_y=0;state.last_pos_z=0
+        elseif state.last_pos_x~=0 or state.last_pos_y~=0 or state.last_pos_z~=0 then
+            ptr.localPosition=V3(0,0,0)
+            state.last_pos_x=0;state.last_pos_y=0;state.last_pos_z=0
+        end
+        local baseHeadRatio=f((srcHeadY-group.originY)/distance)
+        local baseTailRatio=isHold and f((n.end_y-group.originY)/distance) or baseHeadRatio
+        local needStyle=(row.hw_style_ver~=row.slot_ver) or (row.hw_style_tail~=isHold)
+        hwPlacePart3(row,state,recipe,isHold,baseHeadRatio,baseTailRatio,needStyle,hw,true)
+        row.hw_style_ver=row.slot_ver;row.hw_style_tail=isHold
+        if not ready and row.slot_ver~=nil then row.fast_ready_ver=row.slot_ver end
+        if not hr then hr={};row.hwRigid=hr end
+        hr.group=group;hr.epoch=group.epoch;hr.carrier=row.carrier;hr.recipe=recipe
+        hr.dist=distance;hr.chord=row.chord;hr.has_tail=isHold;hr.slot_ver=row.slot_ver;hr.src_head=srcHeadY
+        row.hwTapFast=nil
+        return true
+    end
+    row.hwRigid=nil
+    if state._hw_parent~=hw.tr then
+        if not cachedQId then cachedQId=CS.UnityEngine.Quaternion.identity;cachedQEuler=CS.UnityEngine.Quaternion.Euler end
+        ptr:SetParent(hw.tr,false)
+        ptr.localPosition=V3(0,0,0)
+        ptr.localRotation=cachedQId
+        ptr.localScale=V3(1,1,1)
+        state._hw_parent=hw.tr
+        state.last_pos_x=0;state.last_pos_y=0;state.last_pos_z=0
+    elseif state.last_pos_x~=0 or state.last_pos_y~=0 or state.last_pos_z~=0 then
+        ptr.localPosition=V3(0,0,0)
+        state.last_pos_x=0;state.last_pos_y=0;state.last_pos_z=0
+    end
+    local needStyle=(row.hw_style_ver~=row.slot_ver) or (row.hw_style_tail~=isHold)
+    hwPlacePart3(row,state,recipe,isHold,headRatio,tailRatio,needStyle,hw,false)
+    row.hw_style_ver=row.slot_ver;row.hw_style_tail=isHold
+    if not ready and row.slot_ver~=nil then row.fast_ready_ver=row.slot_ver end
+    local head=state.head
+    local ls,le=recipe.legacy_size_start,recipe.legacy_size_end
+    if not isHold and head and head.last_active==true and head._hw_mode=='unit_center'
+            and state._hw_parent==hw.tr and (recipe.rotate or 0)==0
+            and head._v3_pos and head._v3_scale
+            and ls and le and ls[1] and ls[2] and le[1] and le[2] then
+        local f=scale3float
+        local ft=row.hwTapFast
+        if not ft then ft={};row.hwTapFast=ft end
+        local anchor=recipe.anchor or 4
+        ft.hw=hw;ft.hw_ver=hw.ver;ft.slot_ver=row.slot_ver;ft.recipe=recipe;ft.chord=row.chord
+        ft.head=head;ft.tr=head.transform or head.object.transform
+        ft.pv=head._v3_pos;ft.sv=head._v3_scale
+        ft.ex=recipe.end_x;ft.ey=recipe.end_y
+        ft.dx=f(recipe.start_x-recipe.end_x);ft.dy=f(recipe.start_y-recipe.end_y)
+        ft.w0=ls[1];ft.h0=ls[2]
+        ft.dw=f(le[1]-ls[1]);ft.dh=f(le[2]-ls[2])
+        ft.ox=0.5-(anchor%3)*0.5
+        ft.oy=math.floor(anchor/3)*0.5-0.5
+    else
+        row.hwTapFast=nil
+    end
+    return true
+end
+
 local function submitQuadMesh(part,points,plane,camera,root,depth,tint)
     local U=CS.UnityEngine
     local alpha=tint[4]~=nil and tint[4] or 255
@@ -1426,6 +2449,92 @@ local function submitQuadMesh(part,points,plane,camera,root,depth,tint)
         return
     end
     local rCol,gCol,bCol=tint[1],tint[2],tint[3]
+    if #points==4 then
+        local hw=ensureHwPlane(camera,plane,root)
+        if hw then
+            local p1,p2,p3,p4=points[1],points[2],points[3],points[4]
+            local x0,y0,x1,y1=p1[1],p1[2],p2[1],p2[2]
+            local x2,y2,x3,y3=p3[1],p3[2],p4[1],p4[2]
+            local uver=part.uv_ver or 0
+            if part._hw_parent~=hw.tr then
+                local tr=part.transform or part.object.transform
+                tr:SetParent(hw.tr,false)
+                tr.localPosition=U.Vector3(0,0,0)
+                tr.localRotation=U.Quaternion.identity
+                tr.localScale=U.Vector3(1,1,1)
+                part._hw_parent=hw.tr
+            end
+            if part.last_active==true and part._hw_uver==uver
+                    and part._sq_x0==x0 and part._sq_y0==y0 and part._sq_x1==x1 and part._sq_y1==y1
+                    and part._sq_x2==x2 and part._sq_y2==y2 and part._sq_x3==x3 and part._sq_y3==y3
+                    and part._sq_r==rCol and part._sq_g==gCol and part._sq_b==bCol and part._sq_a==alpha then
+                return
+            end
+            local switched=false
+            if part.clipped_mesh or part._add96_active then
+                part.mesh:Clear()
+                part.mesh.vertices=part.vertices
+                part.mesh.triangles=part.indices
+                part.mesh.uv=part.uvs
+                part.mesh.colors32=part.colors
+                part.clipped_mesh=false;part._add96_active=false;part.cr=nil;part._hw_uver=nil
+                switched=true
+            end
+            local dx1,dy1=x1-x0,y1-y0
+            local dx2,dy2=x2-x0,y2-y0
+            local dx3,dy3=x3-x0,y3-y0
+            local shapeSame=(not switched) and part._hw_mode=='quad_tr'
+                and part._hw_dx1==dx1 and part._hw_dy1==dy1
+                and part._hw_dx2==dx2 and part._hw_dy2==dy2
+                and part._hw_dx3==dx3 and part._hw_dy3==dy3
+            if not shapeSame then
+                local V3=U.Vector3;local verts=part.vertices
+                verts[0]=V3(0,0,0);verts[1]=V3(dx1,dy1,0);verts[2]=V3(dx2,dy2,0);verts[3]=V3(dx3,dy3,0)
+                part.mesh.vertices=verts
+                part.mesh:RecalculateBounds()
+                part._hw_mode='quad_tr'
+                part._hw_dx1,part._hw_dy1=dx1,dy1
+                part._hw_dx2,part._hw_dy2=dx2,dy2
+                part._hw_dx3,part._hw_dy3=dx3,dy3
+            end
+            hwSetPartPos(part,x0,y0)
+            if part._hw_uver~=uver then
+                if part.additive then
+                    part.mesh.uv=part.uvs
+                else
+                    local wuv=part.weightedUvs
+                    local V4=U.Vector4
+                    if wuv.Count==4 and part.uv0x~=nil then
+                        wuv[0]=V4(part.uv0x,part.uv0y,0,1)
+                        wuv[1]=V4(part.uv1x,part.uv1y,0,1)
+                        wuv[2]=V4(part.uv2x,part.uv2y,0,1)
+                        wuv[3]=V4(part.uv3x,part.uv3y,0,1)
+                    else
+                        wuv:Clear()
+                        local uv0,uv1,uv2,uv3=part.uvs[0],part.uvs[1],part.uvs[2],part.uvs[3]
+                        wuv:Add(V4(uv0.x,uv0.y,0,1));wuv:Add(V4(uv1.x,uv1.y,0,1))
+                        wuv:Add(V4(uv2.x,uv2.y,0,1));wuv:Add(V4(uv3.x,uv3.y,0,1))
+                    end
+                    part.mesh:SetUVs(0,wuv)
+                end
+                part.uv_dirty=false
+                part._hw_uver=uver
+            end
+            if part.cr~=rCol or part.cg~=gCol or part.cb~=bCol or part.ca~=alpha then
+                local rgba=U.Color32(rCol,gCol,bCol,alpha)
+                for i=0,3 do part.colors[i]=rgba end
+                part.mesh.colors32=part.colors
+                part.cr,part.cg,part.cb,part.ca=rCol,gCol,bCol,alpha
+            end
+            if part.last_active~=true then
+                part.object:SetActive(true);part.renderer.enabled=true;part.last_active=true
+            end
+            part._sq_r,part._sq_g,part._sq_b,part._sq_a=rCol,gCol,bCol,alpha
+            part._sq_x0,part._sq_y0,part._sq_x1,part._sq_y1=x0,y0,x1,y1
+            part._sq_x2,part._sq_y2,part._sq_x3,part._sq_y3=x2,y2,x3,y3
+            return
+        end
+    end
     local wMin=(plane.clip_depth and plane.clip_depth.near_w) or 1e-4
     local canBake=camera and camera.projectionMatrix~=nil and root and root.InverseTransformPoint~=nil
         and #points==4 and NativeSourceGeometry
@@ -1806,6 +2915,7 @@ function NativeSourcePart3Mesh.Dispose(row)
     end
     row.part3Mesh=nil
     row.fast_ready_ver=nil;row.cached_depth=nil;row.cached_mat_ver=nil
+    row.hwRigid=nil;row.hw_style_ver=nil;row.hw_style_tail=nil
 end
 end
 

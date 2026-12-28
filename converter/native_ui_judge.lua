@@ -27,6 +27,10 @@ local function judgeNumber(transform)
 end
 
 local function systemTime()
+    if Game and Game.SystemTime then return math.floor(Game:SystemTime()) end
+    local T=CS and CS.UnityEngine and CS.UnityEngine.Time
+    local rt=T and T.realtimeSinceStartupAsDouble
+    if rt~=nil then return math.floor(rt*1000) end
     return math.floor(CS.UnityEngine.Time.time*1000)
 end
 

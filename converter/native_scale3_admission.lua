@@ -11,8 +11,29 @@ local function scale3Invoke(method,target)
     return method:Invoke(target,scale3DefaultFlags,nil,scale3Empty,nil)
 end
 local scale3GetterCache={}
+local scale3GetterFnCache={}
 local scale3PublicInstanceFlags
 local function scale3Getter(target,name)
+    local fn=scale3GetterFnCache[name]
+    if fn then
+        local ok,val=pcall(fn,target)
+        if ok and val~=nil then return val end
+    elseif fn==nil then
+        local prop=name:match('^get_(.+)$')
+        if prop then
+            local ok1,v1=pcall(function() return target[prop] end)
+            if ok1 and v1~=nil then
+                scale3GetterFnCache[name]=function(o) return o[prop] end
+                return v1
+            end
+        end
+        local ok2,v2=pcall(function() return target[name](target) end)
+        if ok2 and v2~=nil then
+            scale3GetterFnCache[name]=function(o) return o[name](o) end
+            return v2
+        end
+        scale3GetterFnCache[name]=false
+    end
     local kind=target:GetType()
     local key=type(kind.FullName)=='string' and (kind.FullName..':'..name) or nil
     local cached=key and scale3GetterCache[key] or nil
@@ -230,7 +251,8 @@ local function scale3HideRecord(record,carrier)
         NATIVE_SCALE3_ADMISSION.hidden=NATIVE_SCALE3_ADMISSION.hidden+1
     end
 end
-local function scale3HitCarrier(event)
+local scale3HitCarrierFast,scale3HitNoteFast
+local function scale3HitCarrier(event,skipNote)
     if not scale3HitCarrierField then
         local kind=event:GetType()
         while kind do
@@ -248,9 +270,29 @@ local function scale3HitCarrier(event)
             kind=kind.BaseType
         end
         assert(scale3HitCarrierField,'Original Scale3 hit carrier unavailable')
+        local fname=scale3HitCarrierField.Name
+        if fname then
+            local okF,valF=pcall(function() return event[fname] end)
+            if okF and valF~=nil then scale3HitCarrierFast=function(e) return e[fname] end end
+        end
     end
-    local carrier=scale3HitCarrierField:GetValue(event)
-    return carrier,carrier and scale3Invoke(scale3HitNoteGetter,carrier)
+    local carrier=scale3HitCarrierFast and scale3HitCarrierFast(event) or scale3HitCarrierField:GetValue(event)
+    if skipNote or not carrier then return carrier,nil end
+    if scale3HitNoteFast then return carrier,scale3HitNoteFast(carrier) end
+    if scale3HitNoteFast==nil then
+        local ok1,v1=pcall(function() return carrier.NoteObject end)
+        if ok1 then
+            scale3HitNoteFast=function(c) return c.NoteObject end
+            return carrier,v1
+        end
+        local ok2,v2=pcall(function() return carrier:get_NoteObject() end)
+        if ok2 then
+            scale3HitNoteFast=function(c) return c:get_NoteObject() end
+            return carrier,v2
+        end
+        scale3HitNoteFast=false
+    end
+    return carrier,scale3Invoke(scale3HitNoteGetter,carrier)
 end
 local function scale3VisualHit()
     if not scale3Recipes then return end

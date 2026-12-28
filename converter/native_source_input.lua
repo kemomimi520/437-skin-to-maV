@@ -3,7 +3,7 @@
 -- NativeBindings and the retained 437 clock/scroll/sort readers precede this.
 local NativeSourceInput={}
 local nativeSourceMethods,nativeSourceFields={},{}
-local nativeSourceEmpty,nativeSourceWaitingPlayer,nativeSourcePreloaded
+local nativeSourceEmpty,nativeSourceDefaultFlags,nativeSourceWaitingPlayer,nativeSourcePreloaded
 local function resolvePublic(object,name,static)
     local kind=static and object or object:GetType()
     local key=kind.FullName..':'..name..(static and ':static' or '')
@@ -236,15 +236,23 @@ local function buildSourceInput(layer,player,allowPreload)
             local tp0=points[0]
             local getTpStart=fastField(tp0,'start')
             local getBeatLen=fastField(tp0,'beatLength')
+            local tpSt0=getTpStart(tp0)
+            local getTpOffset=fastGetter(tpSt0,'get_Offset')
+            local okTpDelay,getTpDelay=pcall(fastGetter,tpSt0,'get_Delay')
+            if not okTpDelay then getTpDelay=nil end
             for i=0,points.Count-1 do
                 local tp=points[i]
-                res.timepoints[#res.timepoints+1]={beat=sourceFraction(getTpStart(tp)),
+                local st=getTpStart(tp)
+                res.timepoints[#res.timepoints+1]={beat=sourceFraction(st),
+                    offset=getTpOffset(st),
+                    delay=getTpDelay and getTpDelay(st) or 0,
                     beat_length=getBeatLen(tp)}
             end
             local c0=list[0]
             local getRaw=fastField(c0,'bcbb')
             local getLane=fastField(c0,'bcbd')
             local getStartOff=fastGetter(c0,'get_StartOffset')
+            local getEndOff=fastGetter(c0,'get_EndOffset')
             local r0=getRaw(c0)
             local getX=fastGetter(r0,'get_X')
             local getRawStart=fastField(r0,'start')
@@ -263,9 +271,15 @@ local function buildSourceInput(layer,player,allowPreload)
             end
             for i=0,list.Count-1 do
                 local carrier=list[i];local raw=getRaw(carrier)
+                local startOff=getStartOff(carrier)
+                local endOff=getEndOff(carrier)
+                if endOff<startOff then endOff=startOff end
                 res.notes[#res.notes+1]={nid=i,lane=getLane(carrier)+1,
-                    source_lane=getX(raw)+1,beat=fastFrac(getRawStart(raw)),
-                    endbeat=fastFrac(getRawEnd(raw)),_carrier_start=getStartOff(carrier)}
+                    source_lane=getX(raw)+1,source_order=i,
+                    beat=fastFrac(getRawStart(raw)),
+                    endbeat=fastFrac(getRawEnd(raw)),
+                    time=startOff,endtime=endOff,
+                    _carrier_start=startOff}
                 cMap[i]=carrier
             end
             -- Exact 437 equal-beat order when loose source MC matches; safe
@@ -283,17 +297,76 @@ local function buildSourceInput(layer,player,allowPreload)
                 for i=0,effects.Count-1 do
                     local effect=effects[i]
                     local timing=getStart(effect)
-                    if getBeatValid(timing) then
-                        local value=getVal(effect)
-                        local kind=CS.System.Convert.ToInt32(getKind(effect))
-                        local vt=CS.System.Convert.ToInt32(getVt(value))
-                        if (vt==2 or vt==3 or vt==4) and not getDbl then getDbl=fastGetter(value,'get_Double') end
-                        local num=(vt==2 or vt==3 or vt==4) and getDbl(value) or nil
-                        res.effects[#res.effects+1]={beat=fastFrac(timing),type=kind,
-                            variant_type=vt,value=num}
+                    local validBeat=getBeatValid(timing)
+                    local value=getVal(effect)
+                    local kind=CS.System.Convert.ToInt32(getKind(effect))
+                    local vt=CS.System.Convert.ToInt32(getVt(value))
+                    if (vt==2 or vt==3 or vt==4) and not getDbl then getDbl=fastGetter(value,'get_Double') end
+                    local num=(vt==2 or vt==3 or vt==4) and getDbl(value) or nil
+                    res.effects[#res.effects+1]={beat=validBeat and fastFrac(timing) or nil,
+                        offset=getTpOffset(timing),
+                        delay=getTpDelay and getTpDelay(timing) or 0,
+                        type=kind,variant_type=vt,value=num}
+                end
+            end
+            -- Malody V's ParserMC adds time[i].delay (twice on time[0] via
+            -- set_Delay + UpdateOffsetFromBeat) and per-note/segment offsets
+            -- into tp.start.Offset and carrier.StartOffset/EndOffset, which
+            -- JudgeLogicKey judges against directly. LegacyClock assumes
+            -- offset=0 at time[0] with zero delay; if this MC chart has any
+            -- native offset/delay shift, switch to exact native offsets so
+            -- rendered notes, SVs and bars stay locked to JudgeLogicKey.
+            local hasOffsetShift=false
+            local legacyClock=LegacyClock.Build(res.timepoints)
+            for pos,lc in ipairs(legacyClock) do
+                local tp=res.timepoints[lc.idx]
+                local tol=(pos==1) and 0.5 or 1.5
+                if (tp.delay and tp.delay~=0) or (tp.offset and math.abs(tp.offset-lc.offset)>tol) then
+                    hasOffsetShift=true;break
+                end
+            end
+            if not hasOffsetShift then
+                for _,n in ipairs(res.notes) do
+                    if math.abs(n.time-LegacyClock.Time(legacyClock,n.beat))>2
+                            or math.abs(n.endtime-LegacyClock.Time(legacyClock,n.endbeat))>2 then
+                        hasOffsetShift=true;break
                     end
                 end
             end
+            if hasOffsetShift then
+                res.absolute=true
+                -- Keep legacy_order only if it stays monotone in native note.time;
+                -- per-note offsets can reorder notes relative to raw beat order.
+                local byOrd={}
+                local allOrdered=true
+                for _,n in ipairs(res.notes) do
+                    if n.legacy_order then byOrd[#byOrd+1]=n else allOrdered=false;break end
+                end
+                if allOrdered and #byOrd>1 then
+                    table.sort(byOrd,function(a,b) return a.legacy_order<b.legacy_order end)
+                    for i=2,#byOrd do
+                        if byOrd[i].time<byOrd[i-1].time then
+                            for _,n in ipairs(res.notes) do n.legacy_order=nil;n.beat=nil end
+                            break
+                        end
+                    end
+                elseif not allOrdered then
+                    for _,n in ipairs(res.notes) do n.legacy_order=nil;n.beat=nil end
+                end
+            end
+            -- A speed event can be offset independently of all notes. Keep
+            -- their legacy rounding and change only this event's clock.
+            local filtered={}
+            for _,ef in ipairs(res.effects) do
+                local finite=type(ef.offset)=='number' and math.abs(ef.offset)<math.huge
+                if ef.type==1 and type(ef.value)=='number' and math.abs(ef.value)<math.huge
+                        and (finite or (not hasOffsetShift and ef.beat)) then
+                    ef.use_native_offset=finite and (hasOffsetShift or not ef.beat or ef.delay~=0
+                        or math.abs(ef.offset-LegacyClock.ExactTime(legacyClock,ef.beat))>1.5)
+                    filtered[#filtered+1]=ef
+                end
+            end
+            res.effects=filtered
             return res,cMap
         end)
         if okMc and mcInput then
@@ -371,9 +444,10 @@ function NativeSourceInput.Read(layer)
     return buildSourceInput(layer,player,false)
 end
 function NativeSourceInput.Bars(input,scroll)
-    if input.format==1 and not input.absolute then
+    if input.format==1 then
         local okBegin,begin=pcall(function() return sourcePublic(sourceField(input.chart,'biff'),'get_BarBegin') end)
         if okBegin and begin~=nil then
+            if begin==-1 then return {},begin end
             assert(begin>=0 and begin<=4294967295 and begin==math.floor(begin),'Invalid source MC BarBegin')
             if begin>=2147483648 then return {},begin end
         end
@@ -407,13 +481,84 @@ local function resolveCallable(object,name,static,cache,key)
     local cached=cache[key]
     if cached~=nil then return cached,cache[key..'_fn'] end
     local method=resolvePublic(object,name,static)
-    local fn
-    local ok,del=pcall(function()
-        local ftype=CS.System.Func(method.ReturnType)
-        return static and CS.System.Delegate.CreateDelegate(typeof(ftype),method)
-            or CS.System.Delegate.CreateDelegate(typeof(ftype),object,method)
-    end)
-    if ok and del then fn=del end
+    local fn,cls
+    if static and object and object.FullName then
+        local okT,found=pcall(function()
+            local cur=CS
+            for seg in object.FullName:gmatch('[^.+]+') do cur=cur[seg] end
+            return cur
+        end)
+        if okT and found then
+            cls=found
+            local prop=name:match('^get_(.+)$')
+            if prop then
+                local okP,vP=pcall(function() return cls[prop] end)
+                if okP and type(vP)=='number' then fn=function() return cls[prop] end end
+            end
+            if not fn then
+                local okM,vM=pcall(function() return cls[name]() end)
+                if okM and type(vM)=='number' then fn=function() return cls[name]() end end
+            end
+        end
+    end
+    if not static and object then
+        local prop=name:match('^get_(.+)$')
+        if prop then
+            local okP,vP=pcall(function() return object[prop] end)
+            if okP and type(vP)=='number' then fn=function() return object[prop] end end
+        end
+        if not fn then
+            local okM,vM=pcall(function() return object[name](object) end)
+            if okM and type(vM)=='number' then fn=function() return object[name](object) end end
+        end
+    end
+    -- Obfuscated C# properties retain their public get_* method names while
+    -- renaming the property itself (e.g. Malody.Play.bmp.tjz -> get_ChartTime).
+    -- Resolve that property name once via metadata so xLua reads it directly
+    -- instead of falling back to per-frame MethodInfo:Invoke + double boxing.
+    if not fn and ((static and cls) or (not static and object)) then
+        local okProps,props=pcall(function()
+            local flags=CS.System.Enum.Parse(typeof(CS.System.Reflection.BindingFlags),static and 'Public, Static' or 'Public, Instance')
+            local kind=static and object or object:GetType()
+            return kind:GetProperties(flags)
+        end)
+        if okProps and props and props.Length then
+            for i=0,props.Length-1 do
+                local pi=props[i]
+                local okGm,gm=pcall(pi.GetGetMethod,pi)
+                if okGm and gm and gm.Name==name then
+                    local pName=pi.Name
+                    if pName then
+                        if static then
+                            local okP,vP=pcall(function() return cls[pName] end)
+                            if okP and type(vP)=='number' then fn=function() return cls[pName] end;break end
+                        else
+                            local okP,vP=pcall(function() return object[pName] end)
+                            if okP and type(vP)=='number' then fn=function() return object[pName] end;break end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if not fn then
+        local ok,del=pcall(function()
+            local closed
+            if CS.System.Type and CS.System.Type.GetType then
+                local open=CS.System.Type.GetType('System.Func`1')
+                if open and open.MakeGenericType then closed=open:MakeGenericType(method.ReturnType) end
+            end
+            if not closed and CS.System.Func then
+                closed=typeof(CS.System.Func(method.ReturnType))
+            end
+            assert(closed,'Func<T> type unavailable')
+            local d=static and CS.System.Delegate.CreateDelegate(closed,method)
+                or CS.System.Delegate.CreateDelegate(closed,object,method)
+            assert(d and type(d())=='number','Closed getter delegate failed sanity read')
+            return d
+        end)
+        if ok and del then fn=del end
+    end
     cache[key]=method
     cache[key..'_fn']=fn or false
     return method,fn or false
@@ -424,14 +569,22 @@ function NativeSourceInput.Times(input)
     local md,fd=input._m_display,input._f_display
     if not md then md,fd=resolveCallable(input.clock,'get_DisplayTime',true,input,'_c_display');input._m_display=md;input._f_display=fd end
     if fc and fd then return fc(),fd() end
-    local df=CS.System.Reflection.BindingFlags.Default
+    local df=nativeSourceDefaultFlags
+    if not df then df=CS.System.Reflection.BindingFlags.Default;nativeSourceDefaultFlags=df end
     return (fc and fc() or mc:Invoke(nil,df,nil,nativeSourceEmpty,nil)),
         (fd and fd() or md:Invoke(nil,df,nil,nativeSourceEmpty,nil))
 end
 function NativeSourceInput.VisualSpeed(input)
     local ms,fs=input._m_speed,input._f_speed
     if not ms then ms,fs=resolveCallable(input.layer,'get_SpeedScale',false,input,'_c_speed');input._m_speed=ms;input._f_speed=fs end
-    local raw=fs and fs() or ms:Invoke(input.layer,CS.System.Reflection.BindingFlags.Default,nil,nativeSourceEmpty,nil)
+    local raw
+    if fs then
+        raw=fs()
+    else
+        local df=nativeSourceDefaultFlags
+        if not df then df=CS.System.Reflection.BindingFlags.Default;nativeSourceDefaultFlags=df end
+        raw=ms:Invoke(input.layer,df,nil,nativeSourceEmpty,nil)
+    end
     if raw==input._raw_speed and input._f_speed_val then return input._f_speed_val end
     local speed=scale3float(raw)
     assert(speed>0 and speed<math.huge,'Original native visual speed is invalid')

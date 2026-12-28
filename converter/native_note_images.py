@@ -5,6 +5,25 @@ import math
 from PIL import Image
 
 
+def projected_body_texture(image):
+    """Preserve a Part3 quad's source pixels when its edges cross a lane.
+
+    The mesh derives its endpoints from the two Sprite sizes and anchors.
+    Only the texture bounds belong here. Repeat the outer texels so bilinear
+    sampling at those bounds stays inside this sprite after atlas packing.
+    """
+    if min(image.size)<1 or max(image.size)+2>16384:
+        raise ValueError('条身边缘适配会超出已验证的纹理尺寸')
+    w,h=image.size
+    padded=Image.new('RGBA',(w+2,h+2))
+    padded.paste(image,(1,1))
+    padded.paste(image.crop((0,0,1,h)),(0,1))
+    padded.paste(image.crop((w-1,0,w,h)),(w+1,1))
+    padded.paste(padded.crop((0,1,w+2,2)),(0,0))
+    padded.paste(padded.crop((0,h,w+2,h+1)),(0,h+1))
+    return padded,[1/(w+2),1/(h+2),(w+1)/(w+2),(h+1)/(h+2)]
+
+
 def hold_body_slice_edges(image):
     """Keep native atlas-edge filtering out of the stretched body interior.
 

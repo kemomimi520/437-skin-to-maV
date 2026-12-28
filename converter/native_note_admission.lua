@@ -51,7 +51,10 @@ local function initNoteAdmission(data)
         kind=kind.BaseType
     end
     assert(listField,'Original native active list missing')
-    local seen,lastList,lastVersion={},nil,nil
+    local seen,otherSeen,lastList,lastVersion={},{},nil,nil
+    local seenCarrier,otherSeenCarrier,scanCount={},{},0
+    local lastCnt,lastHead,lastTail,verTick=nil,nil,nil,0
+    local fastCarrierGetter,fastNoteGetter
     NATIVE_NOTE_ADMISSION={frames=0,scans=0,configured=0}
     local function configureFields(note,carrierType)
         if stateField then return end
@@ -89,30 +92,158 @@ local function initNoteAdmission(data)
     local function afterUpdate()
         NATIVE_NOTE_ADMISSION.frames=NATIVE_NOTE_ADMISSION.frames+1
         if data.source_visual_pool and not nativeSourcePoolReady() then return end
-        local list=listField:GetValue(layer)
-        if not list then return end
+        local list=lastList
+        if not list then
+            list=listField:GetValue(layer)
+            if not list then return end
+        end
         if not versionField then
             versionField=list:GetType():GetField('_version',CS.System.Enum.Parse(flags,'Instance, NonPublic'))
             assert(versionField,'Original active-list version missing')
         end
-        local version=versionField:GetValue(list)
-        if lastList and (list==lastList or list:Equals(lastList)) and version==lastVersion then return end
-        lastList,lastVersion=list,version
+        if lastList and data.source_visual_pool then
+            local cnt=list.Count
+            if cnt==0 and lastCnt==0 then return end
+            if cnt>0 and nativeSourcePoolReassertLayerWindow then nativeSourcePoolReassertLayerWindow() end
+            if fastCarrierGetter then
+                verTick=verTick+1
+                local tail=cnt>0 and fastCarrierGetter(list[cnt-1]) or nil
+                if cnt==lastCnt and tail==lastTail and (verTick%30)~=0 then
+                    return
+                end
+                local version=versionField:GetValue(list)
+                lastCnt=cnt;lastTail=tail
+                if version==lastVersion then return end
+                lastVersion=version
+            else
+                local version=versionField:GetValue(list)
+                lastCnt=cnt
+                if version==lastVersion then return end
+                lastVersion=version
+            end
+        else
+            local version=versionField:GetValue(list)
+            if lastList and version==lastVersion then return end
+            local cnt=list.Count
+            local tail=(cnt>0 and fastCarrierGetter) and fastCarrierGetter(list[cnt-1]) or nil
+            lastList,lastVersion,lastCnt,lastTail=list,version,cnt,tail
+        end
         NATIVE_NOTE_ADMISSION.scans=NATIVE_NOTE_ADMISSION.scans+1
-        local current={}
+        if data.source_visual_pool and fastCarrierGetter and fastNoteGetter then
+            local cnt=list.Count
+            scanCount=scanCount+1
+            if cnt==0 then
+                for k in pairs(seenCarrier) do seenCarrier[k]=nil end
+                for k in pairs(seen) do seen[k]=nil end
+                return
+            end
+            if (scanCount%60)~=0 then
+                -- Fast incremental tail-first scan: NoteLayer appends newly
+                -- admitted carriers at the end of its active list. Stop as soon
+                -- as we reach an already-masked carrier userdata.
+                for i=cnt-1,0,-1 do
+                    local carrier=fastCarrierGetter(list[i])
+                    if carrier then
+                        if seenCarrier[carrier] then break end
+                        local note=fastNoteGetter(carrier)
+                        if note and note.gameObject.activeInHierarchy then
+                            local id=note:GetInstanceID()
+                            local prevCarrier=seen[id]
+                            if not (prevCarrier~=nil and (prevCarrier==carrier or carrier:Equals(prevCarrier))) then
+                                assert(note:GetType().FullName=='Malody.Scene.Play.Note.PlayNoteKeySkin','Unexpected native note object')
+                                nativeSourceMaskOriginal(note)
+                            end
+                            seen[id]=carrier
+                            seenCarrier[carrier]=true
+                        end
+                    end
+                end
+                return
+            end
+            -- Periodic full sweep (1 in 60 version bumps) keeps seen/seenCarrier
+            -- bounded and guarantees coverage even for non-tail insertions.
+            local curC=otherSeenCarrier
+            for k in pairs(curC) do curC[k]=nil end
+            local curS=otherSeen
+            for k in pairs(curS) do curS[k]=nil end
+            for i=0,cnt-1 do
+                local carrier=fastCarrierGetter(list[i])
+                if carrier then
+                    if seenCarrier[carrier] then
+                        curC[carrier]=true
+                    else
+                        local note=fastNoteGetter(carrier)
+                        if note and note.gameObject.activeInHierarchy then
+                            local id=note:GetInstanceID()
+                            local prevCarrier=seen[id]
+                            if not (prevCarrier~=nil and (prevCarrier==carrier or carrier:Equals(prevCarrier))) then
+                                assert(note:GetType().FullName=='Malody.Scene.Play.Note.PlayNoteKeySkin','Unexpected native note object')
+                                nativeSourceMaskOriginal(note)
+                            end
+                            curS[id]=carrier
+                            curC[carrier]=true
+                        end
+                    end
+                end
+            end
+            otherSeenCarrier=seenCarrier;seenCarrier=curC
+            otherSeen=seen;seen=curS
+            return
+        end
+        local current=otherSeen
+        for k in pairs(current) do current[k]=nil end
         if beginNativePainter then beginNativePainter() end
         for i=0,list.Count-1 do
-            local carrier=carrierField:GetValue(list[i])
-            local note=carrier and noteGetter:Invoke(carrier,defaults,nil,empty,nil)
+            local entry=list[i]
+            local carrier
+            if fastCarrierGetter then
+                carrier=fastCarrierGetter(entry)
+            else
+                local cname=carrierField.Name
+                if cname then
+                    local okF,valF=pcall(function() return entry[cname] end)
+                    if okF and valF~=nil then
+                        fastCarrierGetter=function(e) return e[cname] end
+                        carrier=valF
+                    end
+                end
+                if not fastCarrierGetter then
+                    fastCarrierGetter=function(e) return carrierField:GetValue(e) end
+                    carrier=fastCarrierGetter(entry)
+                end
+            end
+            local note
+            if carrier then
+                if fastNoteGetter then
+                    note=fastNoteGetter(carrier)
+                else
+                    local ok1,v1=pcall(function() return carrier.NoteObject end)
+                    if ok1 and v1~=nil then
+                        fastNoteGetter=function(c) return c.NoteObject end
+                        note=v1
+                    else
+                        local ok2,v2=pcall(function() return carrier:get_NoteObject() end)
+                        if ok2 and v2~=nil then
+                            fastNoteGetter=function(c) return c:get_NoteObject() end
+                            note=v2
+                        else
+                            fastNoteGetter=function(c) return noteGetter:Invoke(c,defaults,nil,empty,nil) end
+                            note=fastNoteGetter(carrier)
+                        end
+                    end
+                end
+            end
             if note and note.gameObject.activeInHierarchy then
                 local id=note:GetInstanceID()
-                local sameSeen=seen[id] and carrier:Equals(seen[id])
+                local prevCarrier=seen[id]
+                local sameSeen=prevCarrier~=nil and (prevCarrier==carrier or carrier:Equals(prevCarrier))
                 if not sameSeen then
                     assert(note:GetType().FullName=='Malody.Scene.Play.Note.PlayNoteKeySkin','Unexpected native note object')
                 end
                 current[id]=carrier
                 if data.source_visual_pool then
-                    nativeSourceMaskOriginal(note)
+                    if not sameSeen then nativeSourceMaskOriginal(note) end
+                    seenCarrier[carrier]=true
                 else
                 configureFields(note,carrier:GetType())
                 local state=stateField:GetValue(note)
@@ -122,7 +253,7 @@ local function initNoteAdmission(data)
                     nativePainterInspect(note,carrier,lane,
                         endOffsetGetter:Invoke(carrier,defaults,nil,empty,nil)>startOffsetGetter:Invoke(carrier,defaults,nil,empty,nil))
                 end
-                if not seen[id] or not carrier:Equals(seen[id]) then
+                if not sameSeen then
                     local policy=assert(modes[lane],'Native visual lane outside source policy')
                     assert(policy==0 or policy==1,'Unimplemented source head policy')
                     if prepareScale3Admission then prepareScale3Admission(note,carrier,lane) end
@@ -138,7 +269,7 @@ local function initNoteAdmission(data)
             end
         end
         if finishNativePainter then finishNativePainter() end
-        seen=current
+        otherSeen=seen;seen=current
     end
     admissionUpdate=afterUpdate
 end

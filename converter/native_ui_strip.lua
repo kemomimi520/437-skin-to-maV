@@ -2,8 +2,12 @@
 -- Normalized child anchors preserve the original factory layout when the
 -- parent moves, rotates or changes scale. No source art is pre-resampled.
 local NativeUiStrip={items={}}
-LegacyStrip.Float=function(value)
-    local n=string.unpack('f',string.pack('f',value));return n
+LegacyStrip.Float=function(v)
+    if v==0 or v~=v then return v end
+    local a=v<0 and -v or v
+    if a<1e-37 or a>1e35 then local n=string.unpack('f',string.pack('f',v));return n end
+    local p=v*536870913.0
+    return p-(p-v)
 end
 function NativeUiStrip.Bind(module,entry)
     local config=entry.source_strip
@@ -37,12 +41,14 @@ function NativeUiStrip.Bind(module,entry)
     entry.strip_state=item
     NativeUiStrip.items[#NativeUiStrip.items+1]=item
 end
-function NativeUiStrip.Update()
-    local U=CS and CS.UnityEngine
-    local fc=U and U.Time and U.Time.frameCount
-    for _,item in ipairs(NativeUiStrip.items) do
+function NativeUiStrip.Update(fc)
+    local items=NativeUiStrip.items
+    if #items==0 then return end
+    if fc==nil then local U=CS and CS.UnityEngine;fc=U and U.Time and U.Time.frameCount end
+    for _,item in ipairs(items) do
         local ms=item.motion_state
-        if not (fc~=nil and item.has_color and (not ms or ms.all_done) and not item.has_inline_motion and (fc%30)~=0) then
+        if not (fc~=nil and item.has_color and (not ms or ms.all_done) and not item.has_inline_motion and item._period==fc//30) then
+            item._period=fc and fc//30
             if item.original.enabled~=false then item.original.enabled=false end
             local c=item.original.color
             if (not item.has_color) or item.cr~=c.r or item.cg~=c.g or item.cb~=c.b or item.ca~=c.a then

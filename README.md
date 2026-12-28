@@ -3,37 +3,42 @@
 Malody 4.3.7 `.msz` / 皮肤文件夹 → Malody V 原生 Key (`.msp`, `free=false`) 皮肤转换工具。  
 Convert legacy **Malody 4.3.7** Key-mode skins (`.msz` or skin folders) into **Malody V** native Key skin packages (`.msp`, `free=false`).
 
----
+[下载 Windows 版](https://github.com/kemomimi520/437-skin-to-maV/releases/latest) · [在线转换](https://om.pip.wang/tools/msz-to-msp/) · [使用说明](docs/usage.md) · [验证范围](docs/STATUS.md)
+
+**v0.3.0-dev14** 修复了部分 5K、6K、7K 皮肤因长条比轨距宽而中止转换的问题。原始宽度、锚点和轨道中心会一并保留。已恢复未指定自定义动画时的默认 Combo 效果。
+
+此版本供测试。游戏负责输入、判定、计分和 Replay。Android 实机、皮肤上传和真人正常游玩的成绩上传仍待验证。
 
 ## 快速使用 / Quick Start
 
-### 方式 1：Windows 单文件版（推荐 / Recommended）
-前往 **Releases** 下载单个独立可执行文件 `msz转msp（把msz直接拖到上面）.exe`（无需解压、无需安装 Python、无 `.cmd` 脚本）：
-- **直接拖拽转换**：把一个或多个 `.msz` 文件（或解压后的 4.3.7 皮肤文件夹）**直接拖到 `.exe` 图标上**，转换完成后会在原文件同级目录下自动生成原生 Key `.msp`（文件名空格自动规范为 `_` 以兼容 MaV 导入）。
-- **双击打开**：若直接双击运行，也可以把文件/文件夹拖进黑框窗口后按回车转换。
-- **命令行调用**：
-  ```cmd
-  "msz转msp（把msz直接拖到上面）.exe" "你的皮肤.msz"
-  ```
+### Windows
 
-### 方式 2：从源码运行 / Run from Source
-需要 **Windows** + Python 3.11+（仅依赖 `pillow` 与 `protobuf`；内置 `converter/data/freetype250.dll` 用于 FreeType 2.5.0 字体度量与栅格化）：
+从 [Releases](https://github.com/kemomimi520/437-skin-to-maV/releases/latest) 下载 `Ma-Skin-Bridge-0.3.0-dev14-win-x64.exe`。将一个或多个 `.msz` 或 4.3.7 皮肤文件夹拖到 EXE 图标上。默认在输入旁边生成 `.msp`，无需安装 Python。
 
-```bash
-pip install -r requirements.txt
+输入位于游戏安装目录时，用 `-o` 指定游戏目录外的输出位置。下面的命令适用于 PowerShell。
 
-# 直接转换 .msz 或 4.3.7 皮肤文件夹（输出到同级目录）
-python -X utf8 ma_skin_bridge.py path/to/skin.msz
-
-# 指定输出目录
-python -X utf8 ma_skin_bridge.py path/to/skin.msz -o output/
-
-# 自行打包单文件 Windows exe（需额外安装 pyinstaller）
-pip install pyinstaller
-python -X utf8 tools/build_exe.py
+```powershell
+.\Ma-Skin-Bridge-0.3.0-dev14-win-x64.exe --version
+.\Ma-Skin-Bridge-0.3.0-dev14-win-x64.exe ".\皮肤.msz" -o ".\output\皮肤.msp"
 ```
 
----
+### 浏览器
+
+打开[在线转换器](https://om.pip.wang/tools/msz-to-msp/)，等到“转换器已就绪”后选择皮肤，完成后点击文件名下载。页面会联网加载转换程序、字体和所需资源。普通转换在浏览器内完成，提交反馈是另一个操作。
+
+### 从源码运行
+
+使用 Windows、Python 3.11 或更高版本。运行时依赖 Pillow 和 protobuf。内置的 FreeType 2.5.0 用于字体度量和栅格化。
+
+```powershell
+python -m pip install -r requirements.txt
+python -X utf8 ma_skin_bridge.py ".\皮肤.msz" -o ".\output\皮肤.msp"
+python -X utf8 -m unittest discover -s tests -p "test_*.py" -v
+
+# 可选，打包本地单文件 EXE
+python -m pip install pyinstaller
+python -X utf8 tools/build_exe.py
+```
 
 ## 核心特性 / Features
 

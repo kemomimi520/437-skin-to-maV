@@ -1,7 +1,13 @@
 -- Original SkinRuntimeFill remains the native HP/progress value provider.
 -- Only its display is adapted to 437 ProgressBarLine / ProgressBarDot.
 local NativeUiMeter={items={}}
-local function meterFloat(v) local n=string.unpack('f',string.pack('f',v));return n end
+local function meterFloat(v)
+    if v==0 or v~=v then return v end
+    local a=v<0 and -v or v
+    if a<1e-37 or a>1e35 then local n=string.unpack('f',string.pack('f',v));return n end
+    local p=v*536870913.0
+    return p-(p-v)
+end
 function NativeUiMeter.Step(current,target,dt)
     local step=meterFloat(meterFloat(meterFloat(dt)*1000)/2500)
     target=meterFloat(target)
@@ -9,18 +15,22 @@ function NativeUiMeter.Step(current,target,dt)
     if current>target then return math.max(target,meterFloat(current-step)) end
     return current
 end
-function NativeUiMeter.Plan(config,value)
-    local rows={};local first=config.frames[1]
+function NativeUiMeter.Plan(config,value,reuse)
+    local rows=reuse or {};local first=config.frames[1]
     if config.kind=='line' then
         local sx=meterFloat(config.size[1]/first.width)
         local sy=meterFloat(config.size[2]/first.height)
         local crop=meterFloat(first.trim[3]*value)
         local x=meterFloat(first.offset[1]-(config.reverse and crop or 0))
-        rows[1]={frame=1,left=meterFloat((config.reverse and config.size[1] or 0)+meterFloat(x*sx)),
-            bottom=meterFloat(first.offset[2]*sy),width=meterFloat(crop*sx),
-            height=meterFloat(first.trim[4]*sy),
-            uv={(first.trim[1]+(config.reverse and first.trim[3]-crop or 0))/first.width,
-                (first.height-first.trim[2]-first.trim[4])/first.height,crop/first.width,first.trim[4]/first.height}}
+        local row=rows[1]
+        if not row then row={uv={}};rows[1]=row end
+        row.frame=1;row.left=meterFloat((config.reverse and config.size[1] or 0)+meterFloat(x*sx))
+        row.bottom=meterFloat(first.offset[2]*sy);row.width=meterFloat(crop*sx)
+        row.height=meterFloat(first.trim[4]*sy)
+        local uv=row.uv
+        uv[1]=(first.trim[1]+(config.reverse and first.trim[3]-crop or 0))/first.width
+        uv[2]=(first.height-first.trim[2]-first.trim[4])/first.height
+        uv[3]=crop/first.width;uv[4]=first.trim[4]/first.height
     else
         local scale=meterFloat(config.size[2]/first.trim[4])
         local spacing=config.spacing
@@ -31,11 +41,16 @@ function NativeUiMeter.Plan(config,value)
         for i=1,config.count do
             local frame=i>config.count-lit and 1 or 2
             local texture=config.frames[frame]
-            rows[i]={frame=frame,left=x,bottom=0,width=meterFloat(texture.width*scale),
-                height=meterFloat(texture.height*scale),uv={0,0,1,1}}
+            local row=rows[i]
+            if not row then row={uv={}};rows[i]=row end
+            row.frame=frame;row.left=x;row.bottom=0
+            row.width=meterFloat(texture.width*scale);row.height=meterFloat(texture.height*scale)
+            row.uv[1],row.uv[2],row.uv[3],row.uv[4]=0,0,1,1
             x=meterFloat(x+step)
         end
     end
+    local n=config.kind=='line' and 1 or config.count
+    for i=#rows,n+1,-1 do rows[i]=nil end
     return rows
 end
 function NativeUiMeter.Bind(module,entry)
@@ -68,6 +83,17 @@ function NativeUiMeter.Bind(module,entry)
         item.children[i]=raw;item.rects[i]=rect
     end
     image.enabled=false
+    if xlua and xlua.load_assembly then pcall(xlua.load_assembly,'UnityEngine.UIModule') end
+    if U and U.Canvas and typeof and typeof(U.Canvas)~=nil then
+        pcall(function()
+            local go=image.gameObject
+            if go and go.GetComponent and go.AddComponent and not go:GetComponent(typeof(U.Canvas)) then
+                local c=go:AddComponent(typeof(U.Canvas))
+                c.overrideSorting=false
+            end
+        end)
+    end
+    NativeUiMeter._dirty=true
     NativeUiMeter.items[#NativeUiMeter.items+1]=item
 end
 function NativeUiMeter.Draw(item,settling)
@@ -93,7 +119,8 @@ function NativeUiMeter.Draw(item,settling)
         item.drawn_crop=meterFloat(first.trim[3]*item.current)
     end
     local U=CS.UnityEngine;local factor=cfg.units_per_pixel
-    local plan=NativeUiMeter.Plan(cfg,item.current)
+    local plan=NativeUiMeter.Plan(cfg,item.current,item.plan)
+    item.plan=plan
     local metaCache=item.sprite_meta
     if not metaCache then metaCache={};item.sprite_meta=metaCache end
     local texCache=item.last_tex
@@ -124,24 +151,73 @@ function NativeUiMeter.Draw(item,settling)
     item.drawn_current=item.current;item.drawn_visible=visible
 end
 function NativeUiMeter.Reset()
+    NativeUiMeter._dirty=true
     for _,item in ipairs(NativeUiMeter.items) do
-        item.current=0;item.last_frame=nil;item.drawn_current=nil;item.drawn_lit=nil;item.drawn_crop=nil;NativeUiMeter.Draw(item)
+        item.current=0;item.last_frame=nil;item._last_rt=nil;item._last_fc=nil;item.drawn_current=nil;item.drawn_lit=nil;item.drawn_crop=nil;item._settling=true;NativeUiMeter.Draw(item)
     end
 end
-function NativeUiMeter.Update()
-    local time=CS.UnityEngine.Time
-    for _,item in ipairs(NativeUiMeter.items) do
-        local image=item.image
-        local settling=false
-        if item.last_frame~=time.frameCount then
-            local target=image.fillAmount
-            if target~=item.current then
-                item.current=NativeUiMeter.Step(item.current,target,time.deltaTime)
-                settling=item.current~=target
+function NativeUiMeter.Update(fc,dt)
+    local items=NativeUiMeter.items
+    if #items==0 then return end
+    local time
+    if fc==nil then time=CS.UnityEngine.Time;fc=time and time.frameCount end
+    local dirty=NativeUiMeter._dirty==true
+    NativeUiMeter._dirty=false
+    local rt,rtRead,frameDt=nil,false,nil
+    for _,item in ipairs(items) do
+        local settling=item._settling==true
+        local polls=item._polls or 0
+        -- The native frame driver can skip every multiple of 16 at high FPS.
+        local needPoll=dirty or settling or polls<=10 or fc==nil or item.last_frame==nil or fc//16~=item.last_frame//16
+        if needPoll then
+            if polls<=10 then item._polls=polls+1 end
+            local image=item.image
+            local stepSettling=false
+            if fc==nil or item.last_frame~=fc then
+                local target=image.fillAmount
+                if target~=item.current then
+                    local stepDt=dt
+                    if stepDt==nil then
+                        if not rtRead then
+                            time=time or CS.UnityEngine.Time
+                            rt=time and time.realtimeSinceStartupAsDouble or nil
+                            rtRead=true
+                        end
+                        if settling and rt~=nil and item._last_rt~=nil then
+                            local rawDt=rt-item._last_rt
+                            local frameGap=(fc~=nil and item._last_fc~=nil) and (fc-item._last_fc) or 1
+                            if rawDt<=0 then
+                                stepDt=0
+                            elseif frameGap>5 and rawDt>0.05 then
+                                if frameDt==nil then frameDt=time.deltaTime end
+                                stepDt=(rawDt>frameDt*2) and frameDt or rawDt
+                            else
+                                stepDt=rawDt
+                            end
+                        else
+                            if frameDt==nil then time=time or CS.UnityEngine.Time;frameDt=time.deltaTime end
+                            stepDt=frameDt
+                        end
+                        if rt~=nil and (not item._last_rt or rt>item._last_rt) then
+                            item._last_rt=rt;item._last_fc=fc
+                        end
+                    end
+                    item.current=NativeUiMeter.Step(item.current,target,stepDt)
+                    stepSettling=item.current~=target
+                    item._settling=stepSettling
+                    if not stepSettling then item._last_rt=nil;item._last_fc=nil end
+                else
+                    item._settling=false
+                    item._last_rt=nil;item._last_fc=nil
+                end
+                item.last_frame=fc
             end
-            item.last_frame=time.frameCount
+            if (not item._img_off) or fc==nil or item._image_period~=fc//60 then
+                if image.enabled~=false then image.enabled=false end
+                item._img_off=true
+                item._image_period=fc and fc//60
+            end
+            NativeUiMeter.Draw(item,stepSettling)
         end
-        if image.enabled~=false then image.enabled=false end
-        NativeUiMeter.Draw(item,settling)
     end
 end

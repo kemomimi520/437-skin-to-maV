@@ -1,27 +1,26 @@
 # 使用说明
 
-## 1. Windows 单文件版（推荐）
+## 1. Windows 单文件版和网页版
 
-工具已打包为单个独立可执行文件 `dist/msz转msp（把msz直接拖到上面）.exe`，无需安装 Python，也不需要任何 `.cmd` 启动脚本或额外文件夹。
+从 [Releases](https://github.com/kemomimi520/437-skin-to-maV/releases/latest) 下载 Windows x64 单文件程序，或打开[在线转换器](https://om.pip.wang/tools/msz-to-msp/)。手机可直接使用浏览器转换。网页首次打开会加载 Pyodide 和所需的转换资源。
 
-### 日常转换（拖拽到 exe）
-1. 准备好旧版 Malody 4.3.7 Key 皮肤文件（`.msz`）或解压后的皮肤文件夹（内含 `script-key-*K.mui`）。
-2. **直接把文件或文件夹拖到 `msz转msp（把msz直接拖到上面）.exe` 图标上**（支持一次拖入多个）。
-3. 弹出控制台显示转换进度；完成后会在原文件/文件夹的**同级目录**自动生成原生 Key 皮肤包 `.msp`（文件名空格与末尾小数点自动替换为 `_`，以兼容 Malody V 导入）。
-4. 转换完成后按回车退出即可；若转换失败，会保留原有 `.msp` 并显示具体原因。
+1. 选择 4.3.7 Key 皮肤包 `.msz` 或包含 `script-key-*K.mui` 的皮肤文件夹。
+2. Windows 下将输入拖到 EXE 图标上，也可双击后将路径拖进窗口并按回车。网页端选择输入后等候转换。
+3. EXE 默认把生成的 `.msp` 放在输入旁边。网页端点击结果中的文件名下载。多种键数可以共用一个包。
+4. 导入 Malody V 后，在对应键数的 Key 谱面中检查效果。转换日志中的提示及包内的 `conversion-report.json` 会标出未验证项目。
 
-> 提示：如果直接双击打开了 `.exe`，也可以直接把 `.msz` 或皮肤文件夹拖进黑框窗口里按回车进行转换。
+原始输入按只读方式处理，输出路径应选在游戏安装目录之外。Windows 下可用 PowerShell 指定单个输入和输出位置。
 
-### 注意事项
-- **禁止在原游戏安装目录内直接输出**：若输入文件位于 `Malody 4.3.7` 或 `Malody V` 安装目录内，程序会自动拒绝写入；请先复制到普通目录再拖入。
-- **仅转换 Key 模式皮肤**：Slide / Pad / Taiko / Catch 等非 Key 模式皮肤会被自动识别并提示跳过。
-- **不创建备份或修改原文件**：转换过程使用系统临时目录解包并在完成后自动清理，原始 `.msz` 全程只读。
+```powershell
+.\Ma-Skin-Bridge-0.3.0-dev14-win-x64.exe ".\皮肤.msz" -o ".\output\皮肤.msp"
+Get-FileHash -Algorithm SHA256 -LiteralPath ".\output\皮肤.msp"
+```
 
----
+核对网页版和桌面版时请使用相同版本和同一个输入文件。原包与解压后的文件夹有不同的来源信息，可能生成不同的整包哈希。
 
 ## 2. 源码运行与命令行参数
 
-安装依赖（Python 3.11+）：
+以下命令适用于安装了 Python 3.11 或更高版本的 Windows 环境。
 ```bash
 pip install -r requirements.txt
 ```

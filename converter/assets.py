@@ -6,7 +6,65 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import struct
+import zlib
 from PIL import Image
+
+
+def png_bytes(image):
+    """Give generated textures the same bytes and names on desktop and web.
+
+    Pillow wheels may use zlib-ng instead of zlib. Keep Pillow's filtered
+    scanlines and ancillary chunks but write IDAT with the standard-library
+    compressor used for the MSP. Original files such as covers stay untouched.
+    """
+    stream = io.BytesIO()
+    image.save(stream, format='PNG', compress_level=1)
+    data = stream.getbuffer()
+    pos = 8
+    while data[pos+4:pos+8] != b'IDAT':
+        pos += 12 + struct.unpack_from('>I', data, pos)[0]
+    out = bytearray(data[:pos])
+    inflate = zlib.decompressobj()
+    encode = zlib.compressobj(6, zlib.DEFLATED, 15, 8, zlib.Z_FILTERED)
+    packed = bytearray()
+    while data[pos+4:pos+8] == b'IDAT':
+        size = struct.unpack_from('>I', data, pos)[0]
+        chunk = data[pos+8:pos+8+size]
+        while chunk:
+            packed.extend(encode.compress(inflate.decompress(chunk, 1024 * 1024)))
+            chunk = inflate.unconsumed_tail
+        pos += 12 + size
+    packed.extend(encode.compress(inflate.flush()))
+    if not inflate.eof:
+        raise ValueError('Generated PNG has incomplete image data')
+    packed.extend(encode.flush())
+    for start in range(0, len(packed), 65536):
+        chunk = packed[start:start+65536]
+        out.extend(struct.pack('>I4s', len(chunk), b'IDAT'))
+        out.extend(chunk)
+        out.extend(struct.pack('>I', zlib.crc32(chunk, zlib.crc32(b'IDAT'))))
+    out.extend(data[pos:])
+    return bytes(out)
+
+
+class PngEncoder:
+    """Share small, metadata-free RGBA textures across branches of one skin."""
+    def __init__(self, byte_limit=24 * 1024 * 1024):
+        self.remaining = byte_limit
+        self.encoded = {}
+
+    def __call__(self, image):
+        if image.mode != 'RGBA' or image.info or image.width * image.height > 1024 * 1024:
+            return png_bytes(image)
+        key = (image.size, hashlib.sha256(image.tobytes()).digest())
+        blob = self.encoded.get(key)
+        if blob is None:
+            blob = png_bytes(image)
+            if len(blob) <= self.remaining and len(self.encoded) < 4096:
+                self.encoded[key] = blob
+                self.remaining -= len(blob)
+        return blob
 
 
 def frame_spec(spec):
@@ -42,6 +100,7 @@ def cocos_premultiplied(image):
 class Assets:
     def __init__(self, source: Path, defaults: Path, output: Path, packs=()):
         self.source, self.output = source, output
+        self.encode_png = png_bytes
         self.direct = {}; self.frames = {}; self.source_names = set(); self.cache = {}; self.atlas_cache = {}; self.records = []; self.missing_packs=[]
         self.defaults = defaults
         if defaults.is_dir():
@@ -135,8 +194,7 @@ class Assets:
             left,top,w,h=trim;image=image.crop((left,top,left+w,top+h))
             trim=[0,0,w,h]
         if premultiplied:image=cocos_premultiplied(image)
-        data = io.BytesIO(); image.save(data,format='PNG')
-        blob = data.getvalue(); digest = hashlib.sha256(blob).hexdigest()
+        blob = self.encode_png(image); digest = hashlib.sha256(blob).hexdigest()
         # maV's real LoadSkinDisk uses Directory.GetFiles(baseDir), without
         # recursion. Image resources must be direct children of the skin root.
         rel = digest[:24]+'.png'
@@ -151,8 +209,8 @@ class Assets:
                     right,bottom=min(left+step,image.width),min(top+step,image.height)
                     x0,y0=max(0,left-1),max(0,top-1)
                     x1,y1=min(image.width,right+1),min(image.height,bottom+1)
-                    crop=image.crop((x0,y0,x1,y1));buffer=io.BytesIO();crop.save(buffer,format='PNG')
-                    encoded=buffer.getvalue();sha=hashlib.sha256(encoded).hexdigest();file=sha[:24]+'.png'
+                    crop=image.crop((x0,y0,x1,y1))
+                    encoded=self.encode_png(crop);sha=hashlib.sha256(encoded).hexdigest();file=sha[:24]+'.png'
                     path=self.output/file;path.parent.mkdir(parents=True,exist_ok=True)
                     if not path.exists():path.write_bytes(encoded)
                     tiles.append({'file':file,'width':crop.width,'height':crop.height,'sha256':sha,
@@ -198,7 +256,7 @@ class Assets:
                 if max(image.size)>16384:raise ValueError('Native atlas exceeds the verified texture limit')
                 extent=image.size
                 image=cocos_premultiplied(image.transpose(Image.Transpose.FLIP_TOP_BOTTOM))
-                stream=io.BytesIO();image.save(stream,format='PNG');blob=stream.getvalue()
+                blob=self.encode_png(image)
                 digest=hashlib.sha256(blob).hexdigest();rel=digest[:24]+'.png'
                 (self.output/rel).write_bytes(blob)
                 self.cache[cache_key]={'file':rel,'sha256':digest,'extent':extent}
@@ -226,7 +284,7 @@ class Assets:
                 if max(image.size)>16384:raise ValueError('Native atlas exceeds the verified texture limit')
                 if rotated:image=image.transpose(Image.Transpose.ROTATE_90)
                 image=cocos_premultiplied(image)
-                stream=io.BytesIO();image.save(stream,format='PNG');blob=stream.getvalue()
+                blob=self.encode_png(image)
                 digest=hashlib.sha256(blob).hexdigest();rel=digest[:24]+'.png'
                 (self.output/rel).write_bytes(blob)
                 self.cache[cache_key]={'file':rel,'sha256':digest,'extent':image.size}
@@ -250,7 +308,7 @@ class Assets:
                         image.putpixel((cx,cy),original.getpixel((max(0,min(original.width-1,sx)),max(0,min(original.height-1,sy)))))
         if rotated:image=image.transpose(Image.Transpose.ROTATE_90)
         image=cocos_premultiplied(image)
-        stream=io.BytesIO();image.save(stream,format='PNG');blob=stream.getvalue()
+        blob=self.encode_png(image)
         digest=hashlib.sha256(blob).hexdigest();rel=digest[:24]+'.png'
         (self.output/rel).write_bytes(blob)
         result={'file':rel,'width':canvas.width,'height':canvas.height,'frame_height':canvas.height,
@@ -261,8 +319,8 @@ class Assets:
         return result
 
     def procedural_white_texture(self):
-        stream=io.BytesIO();Image.new('RGBA',(1,1),(255,255,255,255)).save(stream,format='PNG')
-        blob=stream.getvalue();digest=hashlib.sha256(blob).hexdigest();rel=digest[:24]+'.png'
+        blob=self.encode_png(Image.new('RGBA',(1,1),(255,255,255,255)))
+        digest=hashlib.sha256(blob).hexdigest();rel=digest[:24]+'.png'
         (self.output/rel).write_bytes(blob)
         result={'file':rel,'width':1,'height':1,'frame_height':1,'trim':[0,0,1,1],
                 'alpha_encoding':'cocos-premultiplied-rgb'}

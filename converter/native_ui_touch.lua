@@ -16,9 +16,9 @@ local function resolveTouchRoot(anchor)
     end
     return anchor
 end
-local function resolveCanvasMetrics(U,root)
+local function resolveCanvasMetrics(U,root,cachedRt)
     local aspect,height
-    local rt=root and root.GetComponent and U.RectTransform and root:GetComponent(typeof(U.RectTransform))
+    local rt=cachedRt or (root and root.GetComponent and U.RectTransform and root:GetComponent(typeof(U.RectTransform)))
     if rt and rt.rect and rt.rect.height>0 and rt.rect.width>0 then
         aspect=rt.rect.width/rt.rect.height
         height=rt.rect.height
@@ -73,9 +73,13 @@ function NativeUiTouch.Bind(data)
     assert(anchor,'Native touch regions require an original Key module owner')
     local root=resolveTouchRoot(anchor)
     local unit=CS.Malody.Scene.Play.Skin.SkinRuntime.UnitSize
-    local aspect,height=resolveCanvasMetrics(U,root)
+    local rootRt=root and root.GetComponent and U.RectTransform and root:GetComponent(typeof(U.RectTransform)) or nil
+    local aspect,height=resolveCanvasMetrics(U,root,rootRt)
     disableForeignTouchAreas(U)
-    NativeUiTouch.root=root;NativeUiTouch.lastAspect=aspect
+    NativeUiTouch.root=root;NativeUiTouch.rootRt=rootRt;NativeUiTouch.lastAspect=aspect
+    NativeUiTouch.lastSw=U.Screen and U.Screen.width or nil
+    NativeUiTouch.lastSh=U.Screen and U.Screen.height or nil
+    NativeUiTouch.checkTick=0
     for _,region in ipairs(data.touches) do
         local go=U.GameObject('native-touch-area-'..region.lane,typeof(U.RectTransform))
         go.layer=root.gameObject.layer;go.transform:SetParent(root,false)
@@ -95,9 +99,19 @@ function NativeUiTouch.Bind(data)
 end
 function NativeUiTouch.Update()
     if #NativeUiTouch.bound==0 then return end
+    local tick=(NativeUiTouch.checkTick or 0)+1
+    NativeUiTouch.checkTick=tick
+    if tick>5 and (tick%30)~=0 then return end
     local U=CS.UnityEngine;local root=NativeUiTouch.root
-    disableForeignTouchAreas(U)
-    local aspect,height=resolveCanvasMetrics(U,root)
+    if tick<=5 or (tick%60)==0 then
+        disableForeignTouchAreas(U)
+    end
+    local S=U and U.Screen
+    if S and tick>5 and NativeUiTouch.lastSw==S.width and NativeUiTouch.lastSh==S.height then
+        return
+    end
+    if S then NativeUiTouch.lastSw=S.width;NativeUiTouch.lastSh=S.height end
+    local aspect,height=resolveCanvasMetrics(U,root,NativeUiTouch.rootRt)
     if NativeUiTouch.lastAspect and math.abs(aspect-NativeUiTouch.lastAspect)<=1e-5 then return end
     NativeUiTouch.lastAspect=aspect
     local unit=CS.Malody.Scene.Play.Skin.SkinRuntime.UnitSize

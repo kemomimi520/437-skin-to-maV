@@ -1,9 +1,40 @@
-"""Non-negotiable delivery boundary for converted Key skins.
+"""Output paths and native Key package boundaries.
 
 The retained compiler is a Free renderer, even when a Key judge is attached.
 It cannot satisfy the user's native Key / normal ranked-play requirement.
 Do not turn its Free flag off or alter score eligibility to bypass this gate.
 """
+import json
+import os
+from pathlib import Path
+import sys
+
+from .common import FROZEN, ROOT
+
+
+def check_output(path):
+    """Reject protected destinations before creating directories or staging files."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError('输出不能是符号链接')
+    destination = path.resolve()
+    candidates = [ROOT / 'project.local.json']
+    if FROZEN:
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend([exe_dir / 'project.local.json', exe_dir.parent / 'project.local.json'])
+    elif ROOT.parent.name == 'dist':
+        candidates.append(ROOT.parent.parent / 'project.local.json')
+    protected = [Path(os.environ[k]) for k in ('MA_LEGACY_INSTALL', 'MAV_INSTALL') if os.environ.get(k)]
+    for settings in candidates:
+        if settings.is_file():
+            paths = json.loads(settings.read_text(encoding='utf-8-sig'))
+            protected.extend(Path(paths[k]) for k in ('legacy', 'mav') if paths.get(k))
+    if any(destination.is_relative_to(p.resolve()) for p in protected):
+        raise ValueError('不能在原游戏安装目录内生成文件，请指定其他输出位置')
+    for parent in (destination, *destination.parents):
+        if (parent / 'malody.exe').is_file() or (
+                (parent / 'Malody V.exe').is_file() and (parent / 'GameAssembly.dll').is_file()):
+            raise ValueError('不能在原游戏安装目录内生成文件，请指定其他输出位置')
 
 
 class NativeKeyBackendUnavailable(ValueError):
@@ -18,7 +49,7 @@ def require_native_key_backend():
     """
     raise NativeKeyBackendUnavailable(
         '原 Free 转换后端已停用：它不符合原生 Key、皮肤上传及正常成绩上传要求。'
-        '符合要求的新后端尚未完成，本次未生成或替换 MSP。'
+        '请使用原生 Key 转换入口。本次未生成或替换 MSP。'
     )
 
 
