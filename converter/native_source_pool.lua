@@ -174,7 +174,7 @@ local function initNativeSourcePool(data)
             (config.motion.scope=='legacy-linear-part3-v1' or config.motion.scope=='legacy-mixed-v1'),
             'Retained 437 hold factories require their unbounded head and clipped tail motion')
     end
-    sourcePool={config=config,masked={},slots={},pending={},events={},states={},heldByLane={},generation=0,byCarrier={}}
+    sourcePool={config=config,masked={},slots={},pending={},events={},states={},heldByLane={},generation=0,byCarrier={},byOwner={}}
     NATIVE_SOURCE_POOL={frames=0,created=0,admitted=0,retired=0,reused=0,updates=0,
         visible=0,active=0,source_y=0,judge_time=0,display_time=0,links_preserved=0,
         original_native_links_changed=0,cpp_updates=0,group_moves=0,fast_motion=0,motion_speed=0,motion_distance=config.distance,
@@ -933,22 +933,32 @@ end
 local function sourceSetVisible(row,visible)
     if row.visible~=visible then sourcePart3Visibility(row,visible) end
 end
+local function hideHitRow(pool,module,row)
+    local recipe=scale3Recipes[row.lane]
+    -- A retained LN head hit does not hide the whole body. Without bit 2
+    -- it never advances to the tail; FIFO retirement owns its exit.
+    local hold=row.owner and row.owner.endtime>row.owner.time
+    if recipe.toggle&1~=0 and not (nativeSourceRetainedFactory(recipe.factory) and hold) then
+        LegacyLifetime.Visibility(pool.lifetime,module,false)
+        sourceSetVisible(row,false)
+    end
+end
 local function sourceHideHit(pool,carrier,sourceNote)
+    -- A resolved source note owns at most one current drawable. Index only
+    -- those owners; a retired FIFO entry may still refer to a reused slot.
+    local indexed=sourceNote and pool.byOwner[sourceNote]
+    if indexed and indexed.owner==sourceNote then
+        hideHitRow(pool,indexed.module,indexed)
+        return true
+    end
+    -- Early or unresolved events still need native carrier matching.
     local found=false
     for module,row in pairs(pool.slots) do
         local match=(sourceNote~=nil and row.owner==sourceNote)
             or (row.carrier~=nil and (row.carrier==carrier or ((sourceNote==nil or row.owner==nil) and row.carrier:Equals(carrier))))
         if match then
             found=true
-            local recipe=scale3Recipes[row.lane]
-            -- Plain Part3 toggle 1 hides a completed retained head, NOT a
-            -- successfully hit LN. Without bit 2 that head never advances
-            -- to the tail; source FIFO retirement owns its eventual exit.
-            local hold=row.owner and row.owner.endtime>row.owner.time
-            if recipe.toggle&1~=0 and not (nativeSourceRetainedFactory(recipe.factory) and hold) then
-                LegacyLifetime.Visibility(pool.lifetime,module,false)
-                sourceSetVisible(row,false)
-            end
+            hideHitRow(pool,module,row)
         end
     end
     return found
@@ -1148,7 +1158,8 @@ local function updateNativeSourcePool(fc)
         if event.operation=='admit' then
             local n=event.note
             local row=sourcePoolSlot(pool,event.module,assert(pool.input.carriers[n.nid]),n.lane,n,frame.display_y,frameHw)
-            row.owner=n
+            if row.owner then pool.byOwner[row.owner]=nil end
+            row.owner=n;pool.byOwner[n]=row
             NATIVE_SOURCE_POOL.admitted=NATIVE_SOURCE_POOL.admitted+1
         else
             if event.hide then sourceSetVisible(assert(pool.slots[event.module]),false) end
@@ -1208,13 +1219,15 @@ local function updateNativeSourcePool(fc)
                 local tr=ft.tr
                 if head._hw_px~=hx or head._hw_py~=hy then
                     local pv=ft.pv
-                    pv.x=hx;pv.y=hy
+                    if head._hw_px~=hx then pv.x=hx end
+                    if head._hw_py~=hy then pv.y=hy end
                     tr.localPosition=pv
                     head._hw_px=hx;head._hw_py=hy
                 end
                 if head._hw_sx~=hwW or head._hw_sy~=hwH then
                     local sv=ft.sv
-                    sv.x=hwW;sv.y=hwH
+                    if head._hw_sx~=hwW then sv.x=hwW end
+                    if head._hw_sy~=hwH then sv.y=hwH end
                     tr.localScale=sv
                     head._hw_sx=hwW;head._hw_sy=hwH
                 end

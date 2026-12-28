@@ -284,12 +284,7 @@ if DATA.scale3_recipes or DATA.hold_policy or DATA.hold_policies or NativeUiEven
     function OnHit()
         if syncHitsoundVolume then syncHitsoundVolume(false,false) end
         if NATIVE_FRAME_DRIVER then NATIVE_FRAME_DRIVER.hits=NATIVE_FRAME_DRIVER.hits+1 end
-        if NativeUiNumber then
-            NativeUiNumber._dirty=2
-            if NativeUiNumber.items and #NativeUiNumber.items>0 and NativeUiNumber.Update then
-                NativeUiNumber.Update(nil,true)
-            end
-        end
+        if NativeUiNumber then NativeUiNumber.Hit(NATIVE_FRAME_DRIVER) end
         if NativeUiMeter then NativeUiMeter._dirty=true end
         local event=(NativeUiMusicbar and NativeUiMusicbar._hit_event) or Game:HitEvent()
         if NativeUiEvents then NativeUiEvents.Hit(event) end
@@ -686,6 +681,7 @@ local function muteInactiveSoundModules(activeSet)
         end
     end
 end
+local function poolCount(pool) return pool.Count end
 local function syncTargetPool(target,srmEhr)
     local pool=target.pool
     if pool==nil and srmEhr then
@@ -695,7 +691,7 @@ local function syncTargetPool(target,srmEhr)
         end
     end
     if pool then
-        local okC,c=pcall(function() return pool.Count end)
+        local okC,c=pcall(poolCount,pool)
         if okC and type(c)=='number' then return pool,c end
         target.pool=nil
     end
@@ -859,7 +855,7 @@ function Init()
     if NativeUiEvents then NativeUiEvents.items={};NativeUiEvents._dynamic_items=nil;NativeUiEvents._hit_items=nil;NativeUiEvents.by_lane={};NativeUiEvents.pressed={};NativeUiEvents.last_frame=nil;NativeUiEvents._idle=false end
     if NativeUiNumber then
         NativeUiNumber.items={};NativeUiNumber.by_handle={};NativeUiNumber._dirty=10
-        NativeUiNumber._period=nil;NativeUiNumber._animating=false
+        NativeUiNumber._pending_layout=nil;NativeUiNumber._animating=false
     end
     if NativeUiJudge then NativeUiJudge.items={} end
     if NativeUiText then NativeUiText.items={};NativeUiText._all_settled=false end

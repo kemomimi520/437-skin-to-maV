@@ -257,13 +257,6 @@ function NativeSourceBars.Update(pool,recipe,suppress)
     local frame=pool.frame
     local active=LegacyLifetime.StepBars(state.lifetime,frame and NATIVE_SOURCE_POOL.judge_time or 0,
         frame.display_y,pool.config.distance)
-    local rootT=pool.rootTransform or pool.root.transform
-    local depth
-    if NativeSourcePart3Mesh and NativeSourcePart3Mesh.EnsureFrameMapper then
-        depth=NativeSourcePart3Mesh.EnsureFrameMapper(pool.noteCamera,rootT)
-    else
-        depth=pool.noteCamera:WorldToScreenPoint(rootT.position).z
-    end
     local createFn=state._createFn
     if not createFn or state._createPool~=pool or state._createRecipe~=recipe then
         createFn=function(index)
@@ -276,11 +269,22 @@ function NativeSourceBars.Update(pool,recipe,suppress)
         state._createFn=createFn;state._createPool=pool;state._createRecipe=recipe
     end
     local rows=NativeSourceBars.Assign(state,active,createFn,hideBarPart)
+    if #rows==0 then return end
+    local rootT=pool.rootTransform or pool.root.transform
+    local plane=pool.config.motion.legacy_play_plane
+    local cam=pool.noteCamera
+    -- The verified hardware path submits four source-space points and
+    -- returns before using a depth mapper. Build it only on the fallback.
+    local mesh=NativeSourcePart3Mesh
+    local hw=mesh.EnsureHwPlane and mesh.EnsureHwPlane(cam,plane,rootT)
+    local depth
+    if not hw then
+        if mesh.EnsureFrameMapper then depth=mesh.EnsureFrameMapper(cam,rootT)
+        else depth=cam:WorldToScreenPoint(rootT.position).z end
+    end
     local barTint=recipe.color or state._defaultTint
     if not barTint then barTint={255,255,255};state._defaultTint=barTint end
     local ptsBuf=state.pts
-    local plane=pool.config.motion.legacy_play_plane
-    local cam=pool.noteCamera
     local dist=pool.config.distance
     local dispY=frame.display_y
     for i=1,#rows do
@@ -291,6 +295,6 @@ function NativeSourceBars.Update(pool,recipe,suppress)
             part._named_offset=bar.offset
         end
         local points=barGeometryInto(recipe,bar.displayY,dispY,dist,ptsBuf)
-        NativeSourcePart3Mesh.UpdateSprite(part,points,plane,cam,rootT,depth,barTint)
+        mesh.UpdateSprite(part,points,plane,cam,rootT,depth,barTint,nil,hw)
     end
 end

@@ -11,10 +11,28 @@ local function numberFloat(v)
 end
 local numberGlyphs={['%']=10,['.']=11,['-']=12,['+']=13,['x']=14,[':']=15}
 local numberChars={[0]='0','1','2','3','4','5','6','7','8','9',[10]='%',[11]='.'}
-function NativeUiNumber.Plan(config,text,reuse)
+-- Precompute the fixed glyph metrics once for a bound NumberSprite. Do
+-- not cache by score: the number of different strings grows with play time.
+local function glyphMetrics(config)
     local zero=config.glyphs['0']
     local scale=zero and numberFloat(config.height/zero.frame_height) or 1
-    local advance=numberFloat((zero and zero.width or 0)*scale)
+    local base=numberFloat((zero and zero.width or 0)*scale)
+    local metrics={base=base,scale=scale}
+    for key,glyph in pairs(config.glyphs) do
+        local id=tonumber(key)
+        if id then
+            local width=numberFloat(glyph.width*scale)
+            local advance=config.proportional and width or base
+            metrics[id]={width=width,height=numberFloat(glyph.height*scale),advance=advance,
+                step=numberFloat(config.spacing*advance)}
+        end
+    end
+    return metrics
+end
+function NativeUiNumber.Plan(config,text,reuse,metrics)
+    local zero=config.glyphs['0']
+    local scale=metrics and metrics.scale or (zero and numberFloat(config.height/zero.frame_height) or 1)
+    local advance=metrics and metrics.base or numberFloat((zero and zero.width or 0)*scale)
     -- The renderer consumes each plan synchronously. A caller that needs
     -- independent snapshots can omit the item-owned output buffer.
     local result=reuse or {rows={}}
@@ -25,15 +43,20 @@ function NativeUiNumber.Plan(config,text,reuse)
         -- These all have provider slots, including transparent placeholders
         -- for glyphs absent from a permissive old NumberSprite bank.
         if id and id<=11 then slots=slots+1 end
-        local glyph=id and config.glyphs[tostring(id)]
+        local glyph=id and (metrics and metrics[id] or config.glyphs[tostring(id)])
         if glyph then
-            if config.proportional then advance=numberFloat(glyph.width*scale) end
             used=used+1
             local row=rows[used]
             if not row then row={};rows[used]=row end
             row.glyph=id;row.slot=slots;row.left=pen
-            row.width=numberFloat(glyph.width*scale);row.height=numberFloat(glyph.height*scale)
-            pen=numberFloat(numberFloat(config.spacing*advance)+pen);last=advance
+            if metrics then
+                row.width=glyph.width;row.height=glyph.height
+                pen=numberFloat(glyph.step+pen);last=glyph.advance
+            else
+                row.width=numberFloat(glyph.width*scale);row.height=numberFloat(glyph.height*scale)
+                if config.proportional then advance=row.width end
+                pen=numberFloat(numberFloat(config.spacing*advance)+pen);last=advance
+            end
         end
     end
     local width=numberFloat(numberFloat(numberFloat(1-config.spacing)*last)+pen)
@@ -69,6 +92,7 @@ function NativeUiNumber.Bind(module,entry)
         -- native provider refreshes its child pool on a later Unity pass, so
         -- inferring text from the pool can observe stale glyphs.
         managed_by_judge=entry.managed_by_judge==true,text='0',layout_ver=0}
+    item.metrics=glyphMetrics(item.config)
     if item.config.combo_effect and not item.managed_by_judge then
         item.combo={target=0,scale=1,base_color=entry.color}
     end
@@ -142,7 +166,7 @@ function NativeUiNumber.SetManagedText(handle,text)
 end
 function NativeUiNumber.Reset()
     NativeUiNumber._dirty=10
-    NativeUiNumber._period=nil
+    NativeUiNumber._pending_layout=nil
     NativeUiNumber._animating=false
     for _,item in ipairs(NativeUiNumber.items) do
         local c=item.combo
@@ -156,6 +180,7 @@ function NativeUiNumber.Reset()
             item.combo={target=0,scale=1,base_color=c.base_color,retry_target=c.retry_target or c.target}
         end
         item.pool_count=nil;item.last_key=nil;item.last_managed_text=nil
+        item.period=nil;item.sweep=nil
         item.last_pw=nil;item.last_ph=nil;item.last_count=nil;item.last_mask=nil
     end
 end
@@ -186,7 +211,7 @@ local function layoutOverwritten(item,images,count,checkAll)
     end
     return false
 end
-local function updateNumber(item,U,force,fc)
+local function updateNumber(item,U,force,fc,repair,layerPending)
     -- A type=2 chord can cross a digit boundary during the same Unity pass.
     if force and item.managed_by_judge then return end
     local parent=item.transform or item.number.transform
@@ -250,13 +275,19 @@ local function updateNumber(item,U,force,fc)
     -- inspect it. Also verify every child on hits, text changes and a
     -- periodic sweep, including any late size-only write without movement.
     local sweep=fc and fc//64
-    local checkAll=force or changed or not sweep or item.sweep~=sweep
-    if sweep then item.sweep=sweep end
+    local checkAll=changed or not layerPending and (force or repair or not sweep or item.sweep~=sweep)
+    if sweep and not layerPending then item.sweep=sweep end
     local overwritten=item.last_key==nil or layoutOverwritten(item,images,count,checkAll)
     if not changed and not overwritten then return end
-    local rendered=item.managed_by_judge and item.text or table.concat(chars,'',1,count)
-    local plan=NativeUiNumber.Plan(item.config,rendered,item.plan)
-    item.plan=plan
+    local rendered=item.managed_by_judge and item.text or (not changed and item.last_key) or table.concat(chars,'',1,count)
+    local plan=item.plan
+    local rows=item.rows_buf
+    if not plan or item.last_key~=rendered then
+        plan=NativeUiNumber.Plan(item.config,rendered,plan,item.metrics)
+        item.plan=plan
+        if not rows then rows={};item.rows_buf=rows else for k in pairs(rows) do rows[k]=nil end end
+        for _,row in ipairs(plan.rows) do rows[row.slot]=row end
+    end
     assert(item.managed_by_judge or count==plan.slots,'Original Number glyph pool incomplete')
     local factor=item.config.units_per_pixel
     local pw,ph=plan.width*factor,plan.height*factor
@@ -267,9 +298,6 @@ local function updateNumber(item,U,force,fc)
         item.rect.sizeDelta=item.size_vec
         item.last_pw=pw;item.last_ph=ph
     end
-    local rows=item.rows_buf
-    if not rows then rows={};item.rows_buf=rows else for k in pairs(rows) do rows[k]=nil end end
-    for _,row in ipairs(plan.rows) do rows[row.slot]=row end
     local zero=cachedZeroVec2;if not zero then zero=U.Vector2(0,0);cachedZeroVec2=zero end
     for i=1,count do
         local slot=images[i];local rect=slot.rect;local row=rows[i]
@@ -295,7 +323,15 @@ local function updateNumber(item,U,force,fc)
         end
         if overwritten or slot.last_w~=w or slot.last_h~=h then
             if not slot.size_vec or slot.last_w~=w or slot.last_h~=h then
-                slot.size_vec=(w==0 and h==0) and zero or U.Vector2(w,h)
+                local glyph=row and item.metrics and item.metrics[row.glyph]
+                if glyph then
+                    if not glyph.vec or glyph.factor~=factor then
+                        glyph.vec=U.Vector2(w,h);glyph.factor=factor
+                    end
+                    slot.size_vec=glyph.vec
+                else
+                    slot.size_vec=(w==0 and h==0) and zero or U.Vector2(w,h)
+                end
             end
             rect.sizeDelta=slot.size_vec
             slot.last_w=w;slot.last_h=h
@@ -306,27 +342,53 @@ local function updateNumber(item,U,force,fc)
     item.layout_ver=(item.layout_ver or 0)+1
     if item.managed_by_judge then item.last_managed_text=item.text end
 end
+-- Keep intermediate combo transitions (e.g. 99 -> 100 -> 101) synchronous.
+-- Read every resolved glyph, including visibility-only changes and sparse
+-- slots, and repair the native layout on each hit. Only share the extra
+-- inspection of unmoved, unchanged child rectangles within a chord.
+function NativeUiNumber.Hit(driver)
+    NativeUiNumber._dirty=2
+    local items=NativeUiNumber.items
+    if #items==0 then return end
+    local U=CS.UnityEngine
+    local fc=driver and U.Time and U.Time.frameCount
+    if fc==nil or driver.last_unity_frame==fc then
+        NativeUiNumber.Update(nil,true)
+        return
+    end
+    NativeUiNumber._pending_layout=true
+    local active=false
+    for i=1,#items do
+        local item=items[i]
+        updateNumber(item,U,true,fc,false,true)
+        if item.combo and animateCombo(item,item.combo,U) then active=true end
+    end
+    NativeUiNumber._animating=active
+end
 function NativeUiNumber.Update(fc,force)
     local items=NativeUiNumber.items
     if #items==0 then return end
     local U=CS.UnityEngine
-    local scan=true
+    local dirty=NativeUiNumber._dirty or 0
+    local repair=NativeUiNumber._pending_layout
     if not force then
         if fc==nil then local time=U.Time;fc=time and time.frameCount end
-        local dirty=NativeUiNumber._dirty or 0
-        local period=fc and fc//16
-        if period and dirty<=0 and NativeUiNumber._period==period then
-            if not NativeUiNumber._animating then return end
-            scan=false
-        end
-        NativeUiNumber._period=period
+        NativeUiNumber._pending_layout=nil
         if dirty>0 then NativeUiNumber._dirty=dirty-1 end
     end
-    -- Only the expensive native layout scan is throttled. Sample a live
-    -- pulse on every delivered frame, including the exact terminal state.
+    -- Spread the unchanged 16-frame polls and 64-frame sweeps across the
+    -- HUD. Compare periods instead of waiting for an exact frame number:
+    -- the engine can skip callbacks. Never throttle live combo animation.
     local active=false
-    for _,item in ipairs(items) do
-        if scan then updateNumber(item,U,force,fc) end
+    local count=#items
+    for i=1,count do
+        local item=items[i]
+        local phase=fc and fc-(i-1)*16//count
+        local period=phase and phase//16
+        if force or repair or dirty>0 or not period or item.period~=period then
+            if not force then item.period=period end
+            updateNumber(item,U,force,phase,repair and not item.managed_by_judge)
+        end
         if item.combo and animateCombo(item,item.combo,U) then active=true end
     end
     NativeUiNumber._animating=active

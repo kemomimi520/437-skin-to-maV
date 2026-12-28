@@ -134,7 +134,8 @@ function NativeUiEvents.Start(item,bank)
     local rt=T and T.realtimeSinceStartupAsDouble or nil
     item._last_rt=rt
     item._last_fc=rt~=nil and T.frameCount or nil
-    item.image.enabled=true;selectEvent(item)
+    if item.image.enabled~=true then item.image.enabled=true end
+    selectEvent(item)
     if item.config.static_effect then
         if NativeUiMotion and NativeUiMotion.Stop then NativeUiMotion.Stop(item.module) end
         item._last_static_el=nil;item._last_static_bank=nil
@@ -413,8 +414,13 @@ function NativeUiEvents.Update(fc,dt,judgeTime)
                 end
             end
             item.elapsed=item.elapsed+stepMs
-            item.absolute=math.floor(item.elapsed/cfg.interval)
-            selectEvent(item)
+            local index=math.floor(item.elapsed/cfg.interval)
+            -- Start already submitted frame zero, including a bank switch
+            -- at the same index. Keep full timing precision between images.
+            if item.absolute~=index or item.displayed==nil then
+                item.absolute=index
+                selectEvent(item)
+            end
         elseif item.static_start then
             anyWork=true
             if sysTime==nil then sysTime=NativeUiEvents.SystemTime() end

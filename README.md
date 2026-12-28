@@ -5,7 +5,7 @@ Convert legacy **Malody 4.3.7** Key-mode skins (`.msz` or skin folders) into **M
 
 [下载 Windows 版](https://github.com/kemomimi520/437-skin-to-maV/releases/latest) · [在线转换](https://om.pip.wang/tools/msz-to-msp/) · [使用说明](docs/usage.md) · [验证范围](docs/STATUS.md)
 
-**v0.3.0-dev14** 修复了部分 5K、6K、7K 皮肤因长条比轨距宽而中止转换的问题。原始宽度、锚点和轨道中心会一并保留。已恢复未指定自定义动画时的默认 Combo 效果。
+**v0.3.0-dev15** 减少了长条、数字和特效在游戏中的重复计算，保留宽长条和 4.3.7 默认 Combo 动画。要让已有皮肤用上优化，请用原始 `.msz` 或 4.3.7 皮肤文件夹重新转换，再导入 MaV。
 
 此版本供测试。游戏负责输入、判定、计分和 Replay。Android 实机、皮肤上传和真人正常游玩的成绩上传仍待验证。
 
@@ -13,13 +13,13 @@ Convert legacy **Malody 4.3.7** Key-mode skins (`.msz` or skin folders) into **M
 
 ### Windows
 
-从 [Releases](https://github.com/kemomimi520/437-skin-to-maV/releases/latest) 下载 `Ma-Skin-Bridge-0.3.0-dev14-win-x64.exe`。将一个或多个 `.msz` 或 4.3.7 皮肤文件夹拖到 EXE 图标上。默认在输入旁边生成 `.msp`，无需安装 Python。
+从 [Releases](https://github.com/kemomimi520/437-skin-to-maV/releases/latest) 下载 `Ma-Skin-Bridge-0.3.0-dev15-win-x64.exe`。将一个或多个 `.msz` 或 4.3.7 皮肤文件夹拖到 EXE 图标上。默认在输入旁边生成 `.msp`，无需安装 Python。
 
 输入位于游戏安装目录时，用 `-o` 指定游戏目录外的输出位置。下面的命令适用于 PowerShell。
 
 ```powershell
-.\Ma-Skin-Bridge-0.3.0-dev14-win-x64.exe --version
-.\Ma-Skin-Bridge-0.3.0-dev14-win-x64.exe ".\皮肤.msz" -o ".\output\皮肤.msp"
+.\Ma-Skin-Bridge-0.3.0-dev15-win-x64.exe --version
+.\Ma-Skin-Bridge-0.3.0-dev15-win-x64.exe ".\皮肤.msz" -o ".\output\皮肤.msp"
 ```
 
 ### 浏览器

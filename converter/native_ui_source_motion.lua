@@ -73,18 +73,28 @@ local function float(v)
     return p-(p-v)
 end
 local function active(a,t,state)
-    if t<a.start then return false,state end
+    -- Some 437 tracks list a finish before the start. They still retire
+    -- at that earlier time even though active() never emits a live value.
+    if t<a.start then return false,state,math.min(a.start,a.finish) end
     if t<=a.finish then return true,1 end
-    local live=false;local duration=a.finish-a.start
+    local live,wake=false,nil;local duration=a.finish-a.start
     if a.repeats~=0 then
         if a.delay<1 then live=a.repeats==-1 or (t-a.finish)/a.repeats<duration
         else
             local cycle=duration+a.delay;local turn=math.floor((t-a.finish)/cycle)
             live=(a.repeats<1 or turn<a.repeats) and a.delay<=t-cycle*turn-a.finish
+            -- Only a quiet interval strictly before the next repeat is
+            -- skippable. Keep checking retirement near the final cycle.
+            if not live and a.clock=='system' then
+                local nextStart=a.finish+turn*cycle+a.delay
+                if a.repeats==-1 or float(float(nextStart-a.finish)/a.repeats)<float(cycle) then
+                    wake=nextStart
+                end
+            end
         end
     end
-    if not live and (state==-1 or state==1) then return true,0 end
-    return live,live and 1 or 0
+    if not live and (state==-1 or state==1) then return true,0,wake end
+    return live,live and 1 or 0,wake
 end
 local function cubic(t,a,b,c)
     return ((a*t+b)*t+c)*t
@@ -271,6 +281,9 @@ local function mix(a,p,i)
     local to=resolve_endpoint(a.to,a.to_pct,a.to_px,i)
     return from+(to-from)*p
 end
+local function alphaByte(v)
+    return math.min(255,math.max(0,math.floor(float(v*float(2.55)))))
+end
 local function apply(item,a,p)
     local m=item.module
     local method=a.method
@@ -283,9 +296,8 @@ local function apply(item,a,p)
     elseif method=='DoRotate' then setModRot(item,m,mix(a,p,1))
     elseif method=='DoAlpha' then
         -- Cocos stores a byte, including truncation at intermediate values.
-        local from=math.min(255,math.max(0,math.floor(float(a.from[1]*float(2.55)))))
-        local to=math.min(255,math.max(0,math.floor(float(a.to[1]*float(2.55)))))
-        local byte=math.floor(float(from+(to-from)*p))
+        local span=item.alpha_spans[a]
+        local byte=math.floor(float(span[1]+span[2]*p))
         if item._calpha_byte==byte and not (item.frames and item.frames.static_start) then return end
         item._calpha_byte=byte
         -- xLua's integer setter returns zero for a non-integral Lua number.
@@ -369,6 +381,13 @@ function NativeUiMotion.Bind(module,entry)
         plane_ui=entry.source_plane_ui~=nil,can_cull_zero=canCullZero,geom_ver=0,
         has_skew=hasSkew,has_sys=hasSys,skewX=0,skewY=0,anchor=entry.source_anchor or 4,tex_size=entry.source_tex_size}
     entry.motion_state=item
+    for _,a in ipairs(item.motions) do
+        if a.method=='DoAlpha' then
+            local from=alphaByte(a.from[1])
+            if not item.alpha_spans then item.alpha_spans={} end
+            item.alpha_spans[a]={from,alphaByte(a.to[1])-from}
+        end
+    end
     if entry.text_state then entry.text_state.motion_state=item end
     if entry.strip_state then entry.strip_state.motion_state=item end
     if entry.number_state then item.number_state=entry.number_state end
@@ -436,6 +455,7 @@ function NativeUiMotion.Reset()
         item.all_done=false
         item.motions_done=false
         item.loop_only=false;item._paused_inactive=false
+        item.sys_wake=nil
         item._cx=nil;item._cy=nil;item._cw=nil;item._ch=nil;item._crot=nil
         item._calpha_byte=nil;item._calpha_pct=nil;item._last_fs_tok=nil;item._skew_dirty=true
         item.geom_ver=(item.geom_ver or 0)+1
@@ -502,9 +522,16 @@ local function stepMotionFrame(tPrelude,tLive,sys)
                 local preludeChanged=item.last~=tPrelude
                 local liveChanged=item.last_live~=tLive
                 local sysChanged=item.has_sys and item.sys_last~=tSys
-                if preludeChanged or liveChanged or sysChanged then
+                -- If all remaining actions use the same system clock and
+                -- have already emitted their terminal value, nothing is
+                -- observable until the earliest next start. A backward
+                -- jump or a resume always re-enters the original evaluator.
+                if item.sys_wake and item.sys_last and tSys>=item.sys_last and tSys<item.sys_wake then
+                    item.last=tPrelude;item.last_live=tLive;item.sys_last=tSys
+                elseif preludeChanged or liveChanged or sysChanged then
                     local pending=false
                     local loopOnly=true
+                    local nextSys=math.huge
                     local firstIdx=item.first_active or 1
                     local nMotions=#item.motions
                     for i=firstIdx,nMotions do
@@ -522,8 +549,10 @@ local function stepMotionFrame(tPrelude,tLive,sys)
                             end
                             local mt=isSys and tSys or (usePrelude and tPrelude or tLive)
                             local changed=(isSys and sysChanged) or (usePrelude and preludeChanged) or (not isSys and not usePrelude and liveChanged)
+                            local wake
                             if changed then
-                                local live,state=active(a,mt,item.states[i] or -1);item.states[i]=state
+                                local live,state
+                                live,state,wake=active(a,mt,item.states[i] or -1);item.states[i]=state
                                 if mt>=a.finish and (a.repeats==0 or a.repeats~=-1 and
                                     float(float(mt-a.finish)/a.repeats)>=float(a.finish-a.start+a.delay)) then
                                     item.retired[i]=true
@@ -532,6 +561,8 @@ local function stepMotionFrame(tPrelude,tLive,sys)
                             end
                             if not item.retired[i] then
                                 pending=true
+                                if not isSys or not wake then nextSys=nil
+                                elseif nextSys and wake<nextSys then nextSys=wake end
                                 if not ((a.repeats==-1 or a.repeats>=1000) and item.states[i]==1) then
                                     loopOnly=false
                                 end
@@ -544,6 +575,7 @@ local function stepMotionFrame(tPrelude,tLive,sys)
                     item.last_live=tLive
                     if item.has_sys then item.sys_last=tSys end
                     item.loop_only=pending and loopOnly
+                    item.sys_wake=pending and not loopOnly and nextSys or nil
                     if not pending then
                         item.motions_done=true
                         if not (item.has_skew and (item.skew_wrap or item.skewX~=0 or item.skewY~=0)) then

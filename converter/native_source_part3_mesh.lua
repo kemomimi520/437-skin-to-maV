@@ -1600,6 +1600,18 @@ local function hwEnsureHugeBounds(part)
         part.mesh:RecalculateBounds()
     end
 end
+local function retireLanePlane(hw,lp)
+    if not lp.go or (lp.go.Equals and lp.go:Equals(nil)) then return end
+    -- Drawables live longer than a projection. Inactive ones may not bind
+    -- again this frame. Keep their meshes out of the destroyed hierarchy.
+    local tr=lp.tr
+    if tr then
+        for i=(tr.childCount or 0)-1,0,-1 do
+            tr:GetChild(i):SetParent(hw.tr,false)
+        end
+    end
+    CS.UnityEngine.Object.Destroy(lp.go)
+end
 local function ensureHwPlane(camera,plane,root,fc)
     if not (camera and plane and plane.matrix and plane.source_projection) then return nil end
     local T,P=plane.matrix,plane.source_projection
@@ -1744,9 +1756,7 @@ local function ensureHwPlane(camera,plane,root,fc)
         return nil
     end
     if hw and hw.lane_planes then
-        for _,lp in pairs(hw.lane_planes) do
-            if lp.go and not (lp.go.Equals and lp.go:Equals(nil)) then U.Object.Destroy(lp.go) end
-        end
+        for _,lp in pairs(hw.lane_planes) do retireLanePlane(hw,lp) end
     end
     if not hw or not hw.verified then
         hw={go=go,tr=tr,groups={},has_groups=false,ver=0}
@@ -1755,6 +1765,12 @@ local function ensureHwPlane(camera,plane,root,fc)
     hw.p1=P[1];hw.p6=P[6];hw.t1=T[1];hw.t6=T[6];hw.t7=T[7]
     hw.near=near;hw.far=far;hw.q00=Q.m00;hw.q11=Q.m11
     hw.ax=ax;hw.cx0=cx0;hw.by=by;hw.cy0=cy0;hw.mw1=mw1;hw.mw2=mw2;hw.lambda=lambda;hw.is_ortho=isOrtho
+    -- The verified plane has no X contribution to clip Y or W. Entire
+    -- quads below Y + W = 0 or above Y - W = 0 cannot reach the viewport.
+    -- Leave two source units of slack for Transform float rounding.
+    local wy=isOrtho and 0 or mw1
+    hw.bottomY=by+wy>1e-6 and -(cy0+mw2)/(by+wy)-2 or nil
+    hw.topY=by-wy>1e-6 and (mw2-cy0)/(by-wy)+2 or nil
     hw.lane_planes={}
     hw.groups_by_recipe={}
     hw.verified=true;hw.failed=false;hw.ver=(hw.ver or 0)+1
@@ -1860,9 +1876,7 @@ local function ensureHwLanePlane(hw,recipe)
         return lp.verified and lp or nil
     end
     local U=CS.UnityEngine
-    if lp and lp.go and not (lp.go.Equals and lp.go:Equals(nil)) then
-        U.Object.Destroy(lp.go)
-    end
+    if lp then retireLanePlane(hw,lp) end
     if not (w0>1e-4 and w1>1e-4) then
         hw.lane_planes[recipe]={failed=true,sx=sx,ex=ex,sy=sy,ey=ey,w0=w0,w1=w1}
         return nil
@@ -2147,9 +2161,55 @@ local function hwSetPartScale(part,sx,sy)
     end
 end
 
+local function holdExtent(w,h,trim,axis)
+    -- Horizontal body edges stay at the cap centre. Other axes can
+    -- extend vertically by up to half the corresponding body edge.
+    local radius=math.abs(h)*.5
+    if trim then radius=radius*math.max(1,math.abs(2*(trim[2] or 0)-1),math.abs(2*(trim[4] or 1)-1)) end
+    if axis~=1 and axis~=2 then radius=math.max(radius,math.abs(w)*.5) end
+    return radius
+end
+local function outsideSide(hw,axis,y,w,h,trim)
+    local lo,hi=hw.bottomY,hw.topY
+    if lo and y<lo and y+holdExtent(w,h,trim,axis)<lo then return -1 end
+    if hi and y>hi and y-holdExtent(w,h,trim,axis)>hi then return 1 end
+end
+-- A vertical hold with one fixed size keeps the same X and anchor
+-- offsets even when a held head advances independently of its tail.
+-- Cache scalars, not ratios or time. Aspect selection can edit the size
+-- arrays in place, and a lane can use different chord and single art.
+local function verticalHold(geom,recipe,headSize)
+    local a,b=recipe.legacy_size_start,recipe.legacy_size_end
+    local w,h
+    if a and b and a[1] and a[2] and b[1] and b[2] then
+        if a[1]~=b[1] or a[2]~=b[2] then return nil end
+        w,h=a[1],a[2]
+    else
+        local tailSize=recipe.tail_size or recipe.head_size
+        w,h=headSize[1],headSize[2]
+        if w~=tailSize[1] or h~=tailSize[2] then return nil end
+        a=nil
+    end
+    local fixed=geom.fixed
+    if fixed and fixed.width==w and fixed.height==h and fixed.interpolated==(a~=nil) then
+        return fixed
+    end
+    local f=scale3float
+    fixed={width=w,height=h,interpolated=a~=nil}
+    if a then w=f(w);h=f(h) end
+    fixed.w=w;fixed.h=h
+    fixed.x=f(geom.ex)
+    if geom.anchor~=4 then
+        fixed.x=f(fixed.x+f((.5-geom.ax)*w))
+        fixed.oy=f((.5-geom.ay)*h)
+    end
+    geom.fixed=fixed
+    return fixed
+end
 local function hwPlacePart3(row,state,recipe,isHold,headRatio,tailRatio,needStyle,hw,canRigid)
     if not needStyle and state._hw_last_hr==headRatio and state._hw_last_tr==tailRatio
-            and state._hw_last_hold==isHold and state._hw_last_ver==row.slot_ver then
+            and state._hw_last_hold==isHold and state._hw_last_ver==row.slot_ver
+            and state._hw_last_plane==hw.ver and state._hw_last_rigid==canRigid then
         return
     end
     local f=scale3float
@@ -2167,16 +2227,22 @@ local function hwPlacePart3(row,state,recipe,isHold,headRatio,tailRatio,needStyl
         recipe._geom=geom
     end
     local dxSpan,dySpan=geom.dx,geom.dy
-    local hx=f(f(dxSpan*headRatio)+ex)
-    local hy=f(f(dySpan*headRatio)+ey)
     local fixedHead=row.chord and recipe.chord_head_size or isHold and recipe.head_size or recipe.tap_head_size or recipe.head_size
-    local hwW,hwH=part3RectSize(recipe,headRatio,fixedHead)
-    local hcx,hcy
-    if geom.centered then
-        hcx,hcy=hx,hy
+    local fixed=isHold and dxSpan==0 and rotate==0 and verticalHold(geom,recipe,fixedHead)
+    local hwW,hwH,hcx,hcy
+    local hy=f(f(dySpan*headRatio)+ey)
+    if fixed then
+        hwW,hwH=fixed.w,fixed.h
+        hcx,hcy=fixed.x,fixed.oy and f(hy+fixed.oy) or hy
     else
-        local ox,oy=f((.5-geom.ax)*hwW),f((.5-geom.ay)*hwH)
-        hcx,hcy=f(hx+ox*geom.c-oy*geom.s),f(hy+ox*geom.s+oy*geom.c)
+        local hx=f(f(dxSpan*headRatio)+ex)
+        hwW,hwH=part3RectSize(recipe,headRatio,fixedHead)
+        if geom.centered then
+            hcx,hcy=hx,hy
+        else
+            local ox,oy=f((.5-geom.ax)*hwW),f((.5-geom.ay)*hwH)
+            hcx,hcy=f(hx+ox*geom.c-oy*geom.s),f(hy+ox*geom.s+oy*geom.c)
+        end
     end
     local headSource,headSort,headTrim
     if state.fast_head_ver==row.slot_ver and state.fast_head_hold==isHold then
@@ -2188,8 +2254,42 @@ local function hwPlacePart3(row,state,recipe,isHold,headRatio,tailRatio,needStyl
         state.fast_head_src,state.fast_head_sort,state.fast_head_trim=headSource,headSort,headTrim
         state.fast_head_ver=row.slot_ver;state.fast_head_hold=isHold
     end
+    local tcx,tcy,tw,th,headOff,tailOff
+    if isHold then
+        local ty=f(f(dySpan*tailRatio)+ey)
+        if fixed then
+            tw,th=hwW,hwH
+            tcx,tcy=hcx,fixed.oy and f(ty+fixed.oy) or ty
+        else
+            local tx=f(f(dxSpan*tailRatio)+ex)
+            tw,th=part3RectSize(recipe,tailRatio,recipe.tail_size or recipe.head_size)
+            if geom.centered then
+                tcx,tcy=tx,ty
+            else
+                local tox,toy=f((.5-geom.ax)*tw),f((.5-geom.ay)*th)
+                tcx,tcy=f(tx+tox*geom.c-toy*geom.s),f(ty+tox*geom.s+toy*geom.c)
+            end
+        end
+        -- A long hold at the FIFO head keeps later, already off-screen
+        -- holds alive. Only skip mesh work, never retire a slot or freeze
+        -- its retained head. Group-relative coordinates are not screen Y.
+        if not canRigid and not needStyle and rotate==0 and hw.verified then
+            headOff=outsideSide(hw,recipe.body_axis,hcy,hwW,hwH,headTrim)
+            tailOff=outsideSide(hw,recipe.body_axis,tcy,tw,th,recipe.tail_trim)
+        end
+        if headOff and headOff==tailOff then
+            state.body.draw_visible=false;setPartActive(state.body,false)
+            if state.head then state.head.draw_visible=false;setPartActive(state.head,false) end
+            if state.tail then state.tail.draw_visible=false;setPartActive(state.tail,false) end
+            -- Reverse scroll can return to the exact last drawn ratios.
+            state._hw_last_hr=nil
+            return
+        end
+    end
     local head=state.head
-    if head then
+    if head and headOff then
+        head.draw_visible=false;setPartActive(head,false)
+    elseif head then
         head.draw_visible=true
         if head.last_active~=true then setPartActive(head,true) end
         hwEnsureCenteredQuad(head,hwW,hwH,rotate,headTrim,canRigid)
@@ -2197,16 +2297,6 @@ local function hwPlacePart3(row,state,recipe,isHold,headRatio,tailRatio,needStyl
         if needStyle then applyPartStyle(head,headSource,headSort) end
     end
     if isHold then
-        local tx=f(f(dxSpan*tailRatio)+ex)
-        local ty=f(f(dySpan*tailRatio)+ey)
-        local tw,th=part3RectSize(recipe,tailRatio,recipe.tail_size or recipe.head_size)
-        local tcx,tcy
-        if geom.centered then
-            tcx,tcy=tx,ty
-        else
-            local tox,toy=f((.5-geom.ax)*tw),f((.5-geom.ay)*th)
-            tcx,tcy=f(tx+tox*geom.c-toy*geom.s),f(ty+tox*geom.s+toy*geom.c)
-        end
         local dx,dy=f(tcx-hcx),f(tcy-hcy)
         local axis=recipe.body_axis
         local body=state.body
@@ -2319,7 +2409,9 @@ local function hwPlacePart3(row,state,recipe,isHold,headRatio,tailRatio,needStyl
         end
         if needStyle then applyPartStyle(body,row.note.body) end
         local tail=state.tail
-        if tail then
+        if tail and tailOff then
+            tail.draw_visible=false;setPartActive(tail,false)
+        elseif tail then
             local tailSource
             if state.fast_tail_ver==row.slot_ver then
                 tailSource=state.fast_tail_src
@@ -2343,6 +2435,7 @@ local function hwPlacePart3(row,state,recipe,isHold,headRatio,tailRatio,needStyl
     end
     state._hw_last_hr=headRatio;state._hw_last_tr=tailRatio
     state._hw_last_hold=isHold;state._hw_last_ver=row.slot_ver
+    state._hw_last_plane=hw.ver;state._hw_last_rigid=canRigid
 end
 
 function NativeSourcePart3Mesh.UpdateHwNote(row,recipe,n,isHold,headRatio,tailRatio,hidden,canRigid,srcHeadY,current,distance,plane,camera,root,hwPre)
@@ -2439,7 +2532,7 @@ function NativeSourcePart3Mesh.UpdateHwNote(row,recipe,n,isHold,headRatio,tailRa
     return true
 end
 
-local function submitQuadMesh(part,points,plane,camera,root,depth,tint)
+local function submitQuadMesh(part,points,plane,camera,root,depth,tint,frameHw)
     local U=CS.UnityEngine
     local alpha=tint[4]~=nil and tint[4] or 255
     if alpha<=0 then
@@ -2450,7 +2543,7 @@ local function submitQuadMesh(part,points,plane,camera,root,depth,tint)
     end
     local rCol,gCol,bCol=tint[1],tint[2],tint[3]
     if #points==4 then
-        local hw=ensureHwPlane(camera,plane,root)
+        local hw=frameHw or ensureHwPlane(camera,plane,root)
         if hw then
             local p1,p2,p3,p4=points[1],points[2],points[3],points[4]
             local x0,y0,x1,y1=p1[1],p1[2],p2[1],p2[2]
@@ -2891,9 +2984,9 @@ local function submitQuadMesh(part,points,plane,camera,root,depth,tint)
     part.clipped_mesh=true;part._add96_active=false;part.cr=nil
     part.object:SetActive(true);part.renderer.enabled=true;part.last_active=true
 end
-function NativeSourcePart3Mesh.UpdateSprite(part,points,plane,camera,root,depth,tint,sprite)
+function NativeSourcePart3Mesh.UpdateSprite(part,points,plane,camera,root,depth,tint,sprite,frameHw)
     if sprite then NativeSourcePart3Mesh.SetSprite(part,sprite) end
-    submitQuadMesh(part,points,plane,camera,root,depth,tint)
+    submitQuadMesh(part,points,plane,camera,root,depth,tint,frameHw)
 end
 function NativeSourcePart3Mesh.UpdateRaw(part,points,plane,camera,root,depth,tint,texture,uvRect)
     NativeSourcePart3Mesh.SetRaw(part,texture,uvRect)

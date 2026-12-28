@@ -123,31 +123,41 @@ function NativeUiMeter.Draw(item,settling)
     item.plan=plan
     local metaCache=item.sprite_meta
     if not metaCache then metaCache={};item.sprite_meta=metaCache end
-    local texCache=item.last_tex
-    if not texCache then texCache={};item.last_tex=texCache end
+    -- These are adapter-owned children. A one-dot change does not need to
+    -- dirty every RawImage and RectTransform. A retry forces a full redraw.
+    local force=item.drawn_current==nil
     for i,row in ipairs(plan) do
         local raw=item.children[i];local frame=cfg.frames[row.frame]
+        if not force and cfg.kind~='line' and row.sent_frame==row.frame and
+                visible==item.drawn_visible then goto drawn end
         local meta=metaCache[frame.file]
         if not meta then
             local sprite=NativeUiSampling.Sprite(frame.file);local rect=sprite.rect;local texture=sprite.texture
             meta={texture=texture,rx=rect.x,ry=rect.y,rw=rect.width,rh=rect.height,tw=texture.width,th=texture.height}
             metaCache[frame.file]=meta
         end
-        if texCache[i]~=meta.texture then raw.texture=meta.texture;texCache[i]=meta.texture end
+        if force or row.sent_tex~=meta.texture then raw.texture=meta.texture;row.sent_tex=meta.texture end
         raw.uvRect=U.Rect((meta.rx+meta.rw*row.uv[1])/meta.tw,
             (meta.ry+meta.rh*row.uv[2])/meta.th,
             meta.rw*row.uv[3]/meta.tw,meta.rh*row.uv[4]/meta.th)
-        if not item.color_init then raw.color=U.Color(1,1,1,1) end
+        if force then raw.color=U.Color(1,1,1,1) end
         -- 437 show=0 hides the whole Node, independently of opacity. These
         -- children deliberately ignore parent tint/alpha, so an alpha-zero
         -- native provider alone must not leave them visible.
         local wantEn=visible and row.width>0 and row.height>0
         if raw.enabled~=wantEn then raw.enabled=wantEn end
         local rt=(item.rects and item.rects[i]) or raw.rectTransform
-        rt.anchoredPosition=U.Vector2(row.left*factor,row.bottom*factor)
-        rt.sizeDelta=U.Vector2(row.width*factor,row.height*factor)
+        if force or row.sent_left~=row.left or row.sent_bottom~=row.bottom then
+            rt.anchoredPosition=U.Vector2(row.left*factor,row.bottom*factor)
+            row.sent_left=row.left;row.sent_bottom=row.bottom
+        end
+        if force or row.sent_width~=row.width or row.sent_height~=row.height then
+            rt.sizeDelta=U.Vector2(row.width*factor,row.height*factor)
+            row.sent_width=row.width;row.sent_height=row.height
+        end
+        row.sent_frame=row.frame
+        ::drawn::
     end
-    item.color_init=true
     item.drawn_current=item.current;item.drawn_visible=visible
 end
 function NativeUiMeter.Reset()
