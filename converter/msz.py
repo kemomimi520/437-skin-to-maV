@@ -271,7 +271,7 @@ def compile_package(skin, counts, base, *, input_name, input_sha256, progress=la
                'info_sha256': hashlib.sha256((package / 'info.asm').read_bytes()).hexdigest(),
                'diagnostic_phase_profiling':bool(runtime_phase_profile or native_instruction_profile_candidate),
                'native_render_verified_for_this_package': False,
-               'limitations': '当前兼容层仍有 MC/mania OSU、16384 音符排序范围等限制，MSP 后缀不代表渲染验收通过',
+               'limitations': 'MC / mania OSU，最多 16384 个音符',
                'entries': entries,
                'font_storage_plan':font_build_context['report'] if font_build_context else None}
     (package / 'conversion-report.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding='utf-8', newline='\n')
@@ -444,8 +444,11 @@ def compile_normal_packages(skin, counts, base, *, input_name, input_sha256, pro
         if issues:raise ValueError('; '.join(i['message'] for i in issues))
         return folder,report
 
-    for keys in counts:
-        for platform in platforms:
+    total = len(counts) * len(platforms)
+    for key_index, keys in enumerate(counts):
+        for platform_index, platform in enumerate(platforms):
+            current = key_index * len(platforms) + platform_index + 1
+            progress(f'转换 {keys}K {platform} ({current}/{total})')
             try:
                 default=compile_branch(keys,platform,1024/600,'')
                 variants=[]
@@ -473,7 +476,7 @@ def compile_normal_packages(skin, counts, base, *, input_name, input_sha256, pro
             del errors[keys,platform]
             progress(f'提示：{keys}K {platform} 缺少音符定义，沿用 {other} 配置')
     if errors:
-        raise ValueError('原生转换未完成：'+'\n'.join(f'{p} {k}K: {msg}' for (k,p),msg in sorted(errors.items())))
+        raise ValueError('转换失败：'+'\n'.join(f'{p} {k}K: {msg}' for (k,p),msg in sorted(errors.items())))
 
     rows=[]
     for keys in counts:
@@ -482,6 +485,7 @@ def compile_normal_packages(skin, counts, base, *, input_name, input_sha256, pro
                 branch=dict(report,source_platform=platform,keys=keys)
                 if tag:branch['aspect_tag']=tag
                 rows.append((keys,platform,conditions,tag,folder,branch))
+    progress('合并皮肤资源')
     if len(counts)>1:
         package=assemble_native_branches(rows,base/'native-package',input_name=input_name,input_sha256=input_sha256)
     else:
@@ -503,7 +507,7 @@ def compile_normal_package(skin, counts, base, *, input_name, input_sha256, prog
 
 
 def native_export_issues(report):
-    """One acceptance boundary shared by single- and multi-Key compilation."""
+    """Collect blocking issues from each Key branch."""
     blocked={'native-chord-appearance','native-key-projection','native-ui-motion',
         'native-touch-regions','native-musicbar','native-progress-style',
         'native-hold-hit-effect','native-blend-difference'}

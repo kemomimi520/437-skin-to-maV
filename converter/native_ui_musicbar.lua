@@ -217,11 +217,7 @@ function NativeUiMusicbar.Draw(item,time)
 end
 function NativeUiMusicbar.Update(pool,fc)
     assert(pool,'Source musicbar requires the original source visual pool')
-    -- Init/variable notification can precede ChartPlayer.IsPlaying. The
-    -- existing source reader deliberately waits for that native lifecycle.
-    -- Keep the widget hidden until its full density is available, rather
-    -- than showing a convincing but empty progress strip. Ready()/the
-    -- unverified source-widget gate must be checked by native validation.
+    -- Init can precede ChartPlayer.IsPlaying. Wait for the density data.
     if not pool.input or not pool.scroll then return end
     local hasPending=#NativeUiMusicbar.pending>0
     if hasPending then

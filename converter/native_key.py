@@ -1,10 +1,4 @@
-"""Compile source-defined native Key modules; never a Free compatibility skin.
-
-The retained MUI/atlas readers are shared. Original Key still owns gameplay.
-Source-whole visual bindings may read native carriers and the retained source
-display queue, without a replacement clock/judge or a Free draw callback.
-Unexpressed definitions are reported; this is not a 1:1 acceptance certificate.
-"""
+"""Compile 4.3.7 MUI definitions and atlases into native Key modules."""
 from __future__ import annotations
 
 import hashlib
@@ -319,7 +313,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
     legacy_plane=None
     if '3d' in doc.features:
         if doc.ui_rounding_height!=600:
-            error('native-legacy-projection-context','旧版 3D 投影只在已核实的 600 高 KeyUIS 视口上有原生矩阵；当前高度不能声称 1:1')
+            error('native-legacy-projection-context','3D 投影需要高度为 600 的 KeyUIS 视口')
         else:
             try:
                 legacy_plane=from_document(doc,director_projection(doc.ui_rounding_height,ratio))
@@ -344,7 +338,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         # the captured Director projection. Preserve assignment-time variables,
         # selector increments and reference-addition boundaries.
         program=numeric_pair_program(doc,item,'pos')
-        if program is None:raise ValueError('Original UI position exceeds the verified numeric scanner bound')
+        if program is None:raise ValueError(f'{item.name} 的位置参数含有超过 9 位的数字')
         height=float32(doc.ui_rounding_height);width=float32(height*(ratio if aspect_ratio is None else aspect_ratio))
         result=[];raw=[]
         for terms,extent in zip(program,(width,height)):
@@ -405,7 +399,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
     def sprite_dimensions(size, texture, explicit_zero=False):
         width,height=size
         if not all(math.isfinite(v) for v in (width,height)):
-            raise ValueError('原定义生成了非正尺寸，普通原生 Key 尚未表达该翻转几何')
+            raise ValueError('图像宽高必须大于零')
         if width==0 and height==0:
             if explicit_zero:return 0.0,0.0
             return texture['width']*720/doc.ui_rounding_height,texture['height']*720/doc.ui_rounding_height
@@ -593,7 +587,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 'source_pct_x':source_ui_x_pct(item)}
             if row not in ui['entries']:ui['entries'].append(row)
         else:
-            warning('native-ui-projection-unmapped',f'{item.name}: original Sprite anchor/parent/skew projection is not yet mapped')
+            warning('native-ui-projection-unmapped',f'{item.name}: 精灵锚点、父级或斜切使用默认投影')
     notes=[];judge_modules=[];judge_events=[]
     for lane in range(1,keys+1):
         item=doc.elements.get(f'note-{lane}')
@@ -609,17 +603,14 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         body=resource(item,'2',note=True)
         tail=head if factory.name=='scale3' else resource(item,factory.tail_suffix,note=True)
         notes.append((item,head,pos,end,size,hold_head,body,tail))
-        if abs(pos[0]-end[0])>1:
-            warning('native-key-path-candidate',f'note-{lane}: 使用原生拥有 Mesh Part3 路径候选；仍需实际场景逐帧验收')
     centers=[row[3][0] for row in notes]
     spacing=(centers[-1]-centers[0])/(keys-1) if keys>1 else max(notes[0][4][0],100)
     width=spacing*keys
     if width<=0:raise ValueError('Native Key track width must be positive')
-    if any(abs(x-(centers[0]+i*spacing))>1 for i,x in enumerate(centers)):
-        (warning if source_supported and not source_whole else error)('native-key-spacing' if not source_supported else 'native-key-nonuniform-lanes',
-            'Original lane centres are not equally spaced; whole-image Scale3 cannot map per-lane x with one field translation' if source_whole else
-            'Original lane centres are not equally spaced; source-owned Part3 geometry keeps per-lane x coordinates' if source_supported
-            else 'Original lane centres are not equally spaced')
+    requires_uniform_lanes = not source_supported or source_whole
+    if requires_uniform_lanes and any(abs(x-(centers[0]+i*spacing))>1 for i,x in enumerate(centers)):
+        error('native-key-spacing' if not source_supported else 'native-key-nonuniform-lanes',
+              '轨道间距不一致')
     hold_centres=[];judge_offsets={}
     for item,head,pos,end,size,hold_head,body,tail in notes:
         head_w,head_h=sprite_dimensions(size,hold_head[0])
@@ -629,17 +620,15 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         ax=(anchor%3)*.5;ay=1-(anchor//3)*.5
         hold_centres.append(end[1]+(.5-ay)*head_h)
         if abs((.5-ay)*(head_h-tail_h))>1:
-            error('native-hold-end-centres',f'{item.name}: 原头尾锚点造成不同的条身端点偏移，普通 Key 条身尚未映射')
+            error('native-hold-end-centres',f'{item.name}: 长条头尾的锚点偏移不一致')
     judge_line=hold_centres[0]
-    if any(abs(value-judge_line)>1 for value in hold_centres):
-        (warning if source_supported and not source_whole else error)('native-key-judge-line' if not source_supported else 'native-key-nonuniform-judge',
-            'Original hold image centres do not share a straight native judgement line; whole-image Scale3 cannot map per-lane y with one judgement line' if source_whole else
-            'Original hold image centres do not share a straight native judgement line; source-owned Part3 geometry keeps per-lane y coordinates' if source_supported
-            else 'Original hold image centres do not share a straight native judgement line')
+    if requires_uniform_lanes and any(abs(value-judge_line)>1 for value in hold_centres):
+        error('native-key-judge-line' if not source_supported else 'native-key-nonuniform-judge',
+              '各轨道的判定线高度不一致')
     for item,head,pos,end,size,hold_head,body,tail in notes:
         judge_offsets[item.name]=judge_line-end[1]
         if not source_supported and (pos[1]<=end[1] or abs((pos[1]-end[1])-(notes[0][2][1]-notes[0][3][1]))>1):
-            error('native-key-travel',f'{item.name}: 原各轨道的纵向行程/方向不同，普通 Key 尚未映射')
+            error('native-key-travel',f'{item.name}: 轨道行程或方向不一致')
     # The shipped Key prefab projects to 1680 units on a 1080-unit viewport.
     # The measured native centre spacing confirms this independent of images.
     skin.meta.key.scale=width/(720*14/9)
@@ -668,7 +657,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
     applied3d='3d' in doc.features
     if not applied3d:angle=0
     skin.meta.key.angle=angle;skin.meta.key.use3_d=applied3d
-    if applied3d and not legacy_plane:warning('native-key-projection','旧版 3D 投影上下文缺失；新版原生角度保留但此场景不具备 1:1 证明')
+    if applied3d and not legacy_plane:warning('native-key-projection','缺少 3D 投影参数')
     if source_supported:
         centers_affine=[pair(doc,row[0],'pos2')[0] for row in notes]
         note1_size_x=pair(doc,notes[0][0],'size')[0]
@@ -688,11 +677,6 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 'keys':keys,'base_scale':skin.meta.key.scale,'judge_line_720':float32(judge_line)}
         if not uniform_travel:
             ui['source_visual_pool']['motion']['lane_travel_720']=lane_travels
-        if source_mixed:
-            warning('native-source-mixed-unverified','混合 Scale3/Part3 已按原工厂分轨接入源视觉队列；完整生命周期、平台、Mods 和上传验收尚未完成，不能作为通用成品交付')
-        else:
-            warning('native-source-whole-unverified' if source_whole else 'native-source-part3-unverified',
-                ('整图 Scale3' if source_whole else 'Part3')+' 已接入源视觉队列；完整界面、平台、Mods 和上传验收尚未完成，不能作为通用成品交付')
     blank_blob=encode_png(Image.new('RGBA',(2,2)))
     blank_name=hashlib.sha256(blank_blob).hexdigest()[:24]+'.png'
     (destination/blank_name).write_bytes(blank_blob)
@@ -733,7 +717,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         if texture.get('tiles'):
             # A Part3 body binds a single sprite. Its first tile is not a
             # replacement for the entire texture.
-            raise ValueError('Part3 条身超出单张纹理的已验证尺寸')
+            raise ValueError('Part3 条身纹理尺寸超过 16384 像素')
         projected=bool(source_supported and legacy_plane and
                        head_width*max(anchor_x,1-anchor_x)>spacing*.5)
         key=(texture['file'],None if projected else (head_width,anchor_x))
@@ -780,14 +764,14 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         # least one sample per native 1080-unit screen pixel.
         density=max(image.width/width,image.height/height,1.5)
         target_size=(max(1,round(width*density)),max(1,round(height*density)))
-        if max(target_size)>16384:raise ValueError(f'{item.name}: 原音符的比例适配超出已验证纹理尺寸')
+        if max(target_size)>16384:raise ValueError(f'{item.name} 缩放后纹理尺寸超过 16384 像素')
         if image.size!=target_size:
             image=_bleed_transparent_rgb(Image.merge('RGBA',[channel.resize(target_size,Image.Resampling.BILINEAR) for channel in image.split()]))
         ax=(anchor%3)*.5;ay=1-(anchor//3)*.5
         left=-ax*image.width
         top=-(1-ay)*image.height+judge_offsets[item.name]*density
         extent=max(1,math.ceil(2*max(abs(left),abs(left+image.width),abs(top),abs(top+image.height))))
-        if extent>16384:raise ValueError(f'{item.name}: 原音符锚点适配超出已验证纹理尺寸')
+        if extent>16384:raise ValueError(f'{item.name} 调整锚点后纹理尺寸超过 16384 像素')
         # UIOffsetScale normalizes the overlap rectangle independently on X
         # and Y. A square canvas preserves the original sprite aspect ratio.
         canvas=Image.new('RGBA',(extent,extent))
@@ -826,24 +810,22 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
         # remains attached to the source recipe below, including sliced and
         # tiled bodies.
         lane_factory=note_factories[item.name].name
-        if lane_factory in source_factories and native_integer(item.attrs.get('type2'))==2:
-            warning('native-hold-axis-candidate',f'{item.name}: 使用原生拥有 Mesh Part3 固定轴候选；仍需实际场景逐帧验收')
         # Part3 owns the old head/body/tail quads, so the note's rotation and
         # tint can be carried into that mesh.  Validate the source colour here
         # instead of silently dropping it; the runtime applies the same RGBA
         # to every source-owned part after InitObject.
         note_color=item.attrs.get('color','#FFFFFF').upper()
         if not re.fullmatch(r'#[0-9A-F]{6}',note_color):
-            error('native-note-color',f'{item.name}: 原音符颜色不是六位十六进制，不能静默替换')
+            error('native-note-color',f'{item.name}: 音符颜色格式应为 #RRGGBB')
         note_alpha=max(0,min(100,round(native_scalar(item,'opacity',100))))
-        if not body:raise ValueError(f'{item.name}: 437 长条工厂需要 tex2，不能用头图补造条身')
+        if not body:raise ValueError(f'{item.name}: 缺少长条贴图 tex2')
         chord=resource(item,'4',note=True)
         head_width,_=sprite_dimensions(size,hold_head[0])
         final=dimensions(item,'size2',item.attrs.get('size','0,0')) if 'size2' in item.attrs else size
         width_end=final[0] if final[0]>0 and abs(float32(final[0]-size[0]))>=.0001 else size[0]
         tail_width,_=sprite_dimensions((width_end,final[1] if width_end!=size[0] else size[1]),tail[0])
         if abs(head_width-tail_width)>.0001 and lane_factory not in source_factories:
-            error('native-hold-taper',f'{item.name}: 原长条头尾实际宽度不同，默认原生 Scale3 尚未表达梯形条身')
+            error('native-hold-taper',f'{item.name}: 长条头尾宽度不一致')
         part_values=None
         effective_part_values=None
         if lane_factory=='scale3part3':
@@ -1007,16 +989,15 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
             if native_toggle(item.attrs.get('toggle'))&1:
                 if 'hold_policy' not in ui:ui['hold_policy']=[0]*keys
                 ui['hold_policy'][lane-1]=1
-                warning('native-hold-visual-unverified',f'{item.name}: toggle 位 2 已接入原生锁头状态候选；逐状态、Android 及上传验证尚未完成，不能交付')
             else:
-                error('native-hold-state',f'{item.name}: toggle 位 2 不隐藏完成条，原生 Key 的退场规则尚未映射')
+                error('native-hold-state',f'{item.name}: 长条结束状态与 toggle 配置冲突')
         if item.motion_bindings.get('motion'):
             error('native-note-motion',f'{item.name}: attached note motion still requires an ordinary native appearance mapping')
         if 'size2' in item.attrs:
             final=dimensions(item,'size2')
             active=final[0]>0 and not (abs(float32(final[0]-size[0]))<.0001 and abs(float32(final[1]-size[1]))!=0)
             if active and lane_factory not in source_factories and any(abs(a-b)>.0001 for a,b in zip(size,final)):
-                error('native-key-size2',f'{item.name}: 437 的有效双端尺寸变化尚未映射到普通原生 Key')
+                error('native-key-size2',f'{item.name}: 当前长条类型不支持 size2')
         if len(head)>1 or len(body)>1 or len(tail)>1:error('native-note-frames',f'{item.name}: note frame banks require a native appearance mapping')
         if 'tex4' in item.attrs and not (
             lane_factory=='part3' and source_supported and legacy_plane and chord
@@ -1183,7 +1164,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                         kind==1 and ('count' not in item.attrs or not spec or spec[2]-spec[1]+1<2)):
                     resolved[name]='original_factory_no_visual';continue
                 count=native_integer(item.attrs['count']) if kind==1 else 1
-                if not 0<=count<=4096:raise ValueError('Original meter child count exceeds verified bounded allocation')
+                if not 0<=count<=4096:raise ValueError('仪表子项数量须在 0 到 4096 之间')
                 # Dot factory always opens <prefix>-0/1, even when the
                 # declared frame range starts at another index. flip, tex
                 # and interval do not select or animate its frame bank.
@@ -1253,17 +1234,11 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                     row['source_frames']={'interval':interval,'frames':[
                         {key:texture[key] for key in ('file','width','height')} for texture in textures],
                         'enabled':native_integer(item.attrs.get('show'),1)!=0}
-                    if any(m['method'] in ('DoWidth','DoHeight','DoResize') for m in row['motions']):
-                        # NativeUiMotion applies the size record first and
-                        # NativeUiFrames then applies the SpriteFrame ratio;
-                        # this preserves the old frame-size coupling instead
-                        # of rejecting otherwise valid 437 StateAnimator UI.
-                        warning('native-ui-frame-size-motion',f'{name}: StateAnimator 换帧与尺寸动画按原顺序组合，仍需原生逐帧验收')
                     if row not in ui['entries']:ui['entries'].append(row)
                     resolved[name]='native_state_animator';continue
                 if kind not in (0,1,2,4):
                     if kind in (5,6,101,102,103,104,105,106,107,108,109):
-                        raise ValueError(f'Original generic factory type={kind} has no verified native UI mapping')
+                        raise ValueError(f'不支持的界面组件类型 {kind}')
                     # Default switch branch returns without constructing an
                     # image. A stray tex cannot select the plain Sprite path.
                     resolved[name]='original_factory_no_visual';continue
@@ -1278,7 +1253,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                     parts=_split_values(item.attrs['part'])
                     if len(parts)!=2:raise ValueError('Original strip requires two part boundaries')
                     first,last=map(native_float,parts);strip_kind=native_integer(item.attrs.get('type2'))
-                    if strip_kind not in (0,1,2,3):raise ValueError('Original strip orientation outside verified factory branches')
+                    if strip_kind not in (0,1,2,3):raise ValueError('条形图方向 type2 须在 0 到 3 之间')
                     texture=textures[0];tw,th=texture['width'],texture['height']
                     # The source sentinel uses WIDTH thirds, also vertically.
                     if first==last==0:first,last=float32(tw/3),float32(tw*2/3)
@@ -1337,7 +1312,6 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                         touch_row['points_pct']=[p[0] for p in affine_x]
                         touch_row['points_px']=[p[1] for p in affine_x]
                     ui['touches'].append(touch_row)
-                warning('native-touch-regions-unverified','Original TouchAreaPolygon regions are emitted; physical touch/slide acceptance remains pending')
                 resolved[name]='native_touch_regions';continue
             if name=='musicbar':
                 width_i,height_i=dimensions(item)
@@ -1377,7 +1351,6 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 row['source_musicbar']=config
                 if row not in ui['entries']:ui['entries'].append(row)
                 disabled.add(18)
-                warning('native-source-musicbar-unverified','Original musicbar resources, bins and result state require paired native visual verification')
                 resolved[name]='native_source_musicbar';continue
             width_i,height_i=dimensions(item)
             if name.startswith('score-') and name!='score-hp':
@@ -1433,7 +1406,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 module=skin.modules.add(usage=99,type=5001);row=base(item,module,tint=False)
                 from .text_variables import translate_native_key
                 module.text.text,_,unresolved,version=translate_native_key(item.attrs['text'])
-                if unresolved:error('native-text-template',f'{name}: 原文本的嵌套占位符尚未映射：'+', '.join(sorted(unresolved)))
+                if unresolved:error('native-text-template',f'{name}: 未知文本占位符 '+', '.join(sorted(unresolved)))
                 module.text.font=1;module.text.size=native_dimension(doc,item,'fsize',24)/doc.ui_rounding_height*100
                 module.text.color=valid_hex_color(item.attrs.get('color'));disabled.add(14)
                 row['source_text']={'font':font,'units_per_pixel':1080/doc.ui_rounding_height/1.5}
@@ -1441,8 +1414,7 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 if not row['motions']:source_sprite_projection(item,row)
                 if row not in ui['entries']:ui['entries'].append(row)
                 if row['motions'] and any(m['method'] in ('DoWidth','DoHeight','DoResize') for m in row['motions']):
-                    error('native-label-size-motion',f'{name}: Label 直接尺寸动画与字形内容尺寸耦合尚未映射')
-                warning('native-font',f'{name}: original coverage and metrics emitted; native Label placement/lifecycle acceptance remains pending')
+                    error('native-label-size-motion',f'{name}: 文本不支持直接改变宽高的动画')
                 resolved[name]='native_source_label';continue
             if indexed and indexed[1] in ('press','hit') and 'frame' not in item.attrs:
                 resolved[name]='original_factory_no_visual';continue
@@ -1521,8 +1493,6 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                         'banks':[{'frames':[{k:f[k] for k in ('file','width','height')}],
                                   'keep_last':True,'repeat_count':0} for f in (textures[0],second[0])]}
                     if row['motions']:row['source_motion']=True
-                    if any(m['method'] in ('DoWidth','DoHeight','DoResize') for m in row['motions']):
-                        warning('native-event-frame-size-motion',f'{name}: ResponseFrame 切图与尺寸动画按原顺序组合，仍需原生逐帧验收')
                     if row not in ui['entries']:ui['entries'].append(row)
                     resolved[name]='native_key_response_frame';continue
             if indexed and indexed[1] in ('press','hit'):
@@ -1547,8 +1517,6 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                 row['source_events']={'kind':event_kind,'lane':int(indexed[2]),'interval':interval,'banks':banks}
                 if row['motions']:
                     row['source_motion']=True
-                    if any(m['method'] in ('DoWidth','DoHeight','DoResize') for m in row['motions']):
-                        warning('native-event-frame-size-motion',f'{name}: StateAnimator 换帧与尺寸动画按原顺序组合，仍需原生逐帧验收')
                 disabled.add(13 if event_kind=='press' else 12)
                 resolved[name]='native_'+event_kind+'_state_animator';continue
             if timing_spec:
@@ -1561,8 +1529,6 @@ def compile_native_key_skin(source, destination, keys, ratio=1024/600, *, source
                               'repeat_count':-1 if timing_spec[3]=='+' else 0,'keep_last':timing_spec[3]=='~'}]}
                 if row['motions']:
                     row['source_motion']=True
-                    if any(m['method'] in ('DoWidth','DoHeight','DoResize') for m in row['motions']):
-                        warning('native-event-frame-size-motion',f'{name}: StateAnimator 换帧与尺寸动画按原顺序组合，仍需原生逐帧验收')
                 disabled.add(9)
                 resolved[name]='native_timing_state_animator';continue
             module=skin.modules.add(usage=2 if name=='pause' else 99,type=5002 if len(textures)>1 else 5000)

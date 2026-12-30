@@ -1,10 +1,5 @@
 -- Original Scale3Sprite's three quads in one static Unity mesh.
--- This geometry primitive is not a note driver. The caller owns admission,
--- native-parent selection, head/tail policy and disposal. Public export still
--- blocks Scale3 until those separate contracts have been verified.
--- No texture copies, generated per-duration images, Lua draw loop or clock.
--- One mesh keeps all three quads contiguous in the native sorting order;
--- separate SpriteRenderers could interleave with another note's segments.
+-- A single mesh keeps all three segments together in the draw order.
 local function scale3float(value)
     -- string.unpack also returns the next byte offset. This numeric helper
     -- must return ONE value when used at the end of an argument/table list.
@@ -26,7 +21,7 @@ local function scale3Parts(width,height,contentHeight,part)
     local first,last=0,1
     if part then first,last=f(part[1]),f(part[2]) end
     if math.abs(first)<2^-23 and math.abs(last)<2^-23 then first,last=f(width/3),f(f(width+width)/3) end
-    assert(first>=0 and first<last and last<=height,'Unverified Scale3 source interval')
+    assert(first>=0 and first<last and last<=height,'Invalid Scale3 source interval')
     local bottom,centre=f(height-last),f(last-first)
     local scale=f(f(f(contentHeight-first)-bottom)/centre)
     return {

@@ -31,7 +31,7 @@ function LegacyScroll.Build(input)
         end
         return a.beat==b.beat and (a.source_order or a.nid)<(b.source_order or b.nid) or a.beat<b.beat
     end)
-    assert(#ordered>0,'Ma Skin Bridge: empty legacy scroll chart is not certified')
+    assert(#ordered>0,'Empty scroll chart')
     local first,last=ordered[1].time,ordered[#ordered].endtime
     local function clamp(v) return math.max(first,math.min(last,v)) end
     local weights={}

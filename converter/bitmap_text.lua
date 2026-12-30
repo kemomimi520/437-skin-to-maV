@@ -1,6 +1,5 @@
 -- Exact old glyph alpha/metrics, rendered with shipped projective meshes.
 -- Native TMP continues resolving dynamic variables.
--- Candidate path: full font/layout/lifecycle acceptance remains blocked.
 local bitmapTextStates=setmetatable({},{__mode='k'})
 local bitmapTextMaterials={}
 local retainedTextStats={layouts=0,mesh_builds=0,transform_updates=0}

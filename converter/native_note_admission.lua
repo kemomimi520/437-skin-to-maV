@@ -1,11 +1,5 @@
--- Research-only ordinary Key appearance initialization. No Free callback,
--- chart clock, judge, setting or score writes. Original C++ still renders.
--- Observe the native active list; refresh a newly observed native object
--- once with its source head policy. With native_frame_driver, this runs from
--- the original layer's onAfterUpdate through an ORIGINAL C# method target.
--- The older ordinary Update path can miss a later admission in that frame.
--- Neither path yet reproduces the 437 admission/FIFO timeline.
--- The active List version avoids scanning unchanged objects every frame.
+-- Apply the source head policy to newly active objects after the layer
+-- updates. The list version lets unchanged frames skip the scan.
 local admissionUpdate
 local function initNoteAdmission(data)
     admissionUpdate=nil

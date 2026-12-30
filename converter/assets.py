@@ -49,10 +49,17 @@ def png_bytes(image):
 
 
 class PngEncoder:
-    """Share small, metadata-free RGBA textures across branches of one skin."""
+    """Share source textures and generated RGBA images for one conversion."""
     def __init__(self, byte_limit=24 * 1024 * 1024):
         self.remaining = byte_limit
         self.encoded = {}
+        self.textures = {}
+
+    def remember_texture(self, key, result, digest, path):
+        # Branches live in one temporary directory until the final merge.
+        # Keep a reference to the PNG even if the skin exceeds the RAM budget.
+        if len(self.textures) < 4096:
+            self.textures[key] = (dict(result, trim=tuple(result['trim'])), digest, path)
 
     def __call__(self, image):
         if image.mode != 'RGBA' or image.info or image.width * image.height > 1024 * 1024:
@@ -100,12 +107,19 @@ def cocos_premultiplied(image):
 class Assets:
     def __init__(self, source: Path, defaults: Path, output: Path, packs=()):
         self.source, self.output = source, output
+        packs = tuple(packs)
+        self.pack_key = (source, defaults, packs)
         self.encode_png = png_bytes
         self.direct = {}; self.frames = {}; self.source_names = set(); self.cache = {}; self.atlas_cache = {}; self.records = []; self.missing_packs=[]
         self.defaults = defaults
+        self.original_png_hashes = {}
         if defaults.is_dir():
             for p in defaults.iterdir():
-                if p.is_file(): self.direct[p.name.casefold()] = p
+                if p.is_file():
+                    name = p.name.casefold()
+                    if name.endswith('.png.webp'):
+                        name = name[:-5]
+                    self.direct[name] = p
         for p in source.rglob('*'):
             if p.is_file() and not p.is_symlink():
                 rel_name = p.relative_to(source).as_posix().casefold()
@@ -141,9 +155,13 @@ class Assets:
                 # their logical resource filename is retained in the metadata.
                 texture=data.get('metadata',{}).get('textureFileName',p.stem+'.png')
                 atlas=(p.parent/texture).resolve()
+                if not atlas.is_file() and atlas.suffix.lower() == '.png':
+                    atlas = atlas.with_suffix('.png.webp').resolve()
             if not atlas.is_relative_to(p.parent.resolve()):raise ValueError(f'Atlas texture escapes its directory: {p.name}')
             if not atlas.is_file(): continue
             is_source_plist = p in source_plists
+            if not is_source_plist and atlas.name.endswith('.png.webp'):
+                self.original_png_hashes[atlas] = data['metadata']['originalPngSha256']
             for name, frame in data.get('frames',{}).items():
                 key = name.casefold()
                 self.frames[key] = (atlas, frame)
@@ -186,6 +204,23 @@ class Assets:
         if flip not in range(4):raise ValueError(f'Invalid flip mask: {flip}')
         cache_key = (name,flip,trim_canvas,premultiplied)
         if cache_key in self.cache: return self.cache[cache_key]
+        # Sibling Key, platform and aspect branches read the same immutable
+        # inputs. Keep their output files and mutable metadata independent.
+        shared = self.encode_png if isinstance(self.encode_png, PngEncoder) else None
+        key = (self.pack_key, cache_key)
+        saved = shared.textures.get(key) if shared is not None else None
+        if saved is not None and saved[2].is_file():
+            template, digest, previous = saved
+            result = dict(template, trim=list(template['trim']))
+            path = self.output / result['file']
+            if not path.exists():
+                if not self.output.is_dir():
+                    self.output.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(previous.read_bytes())
+            self.cache[cache_key] = result
+            self.records.append({'source':name,'flip':flip,'trim_canvas':trim_canvas,
+                                 'premultiplied':premultiplied,'sha256':digest,**result})
+            return result
         image = self.image(name)
         if flip & 1: image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         if flip & 2: image = image.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
@@ -194,7 +229,8 @@ class Assets:
             left,top,w,h=trim;image=image.crop((left,top,left+w,top+h))
             trim=[0,0,w,h]
         if premultiplied:image=cocos_premultiplied(image)
-        blob = self.encode_png(image); digest = hashlib.sha256(blob).hexdigest()
+        blob = self.encode_png(image)
+        digest = hashlib.sha256(blob).hexdigest()
         # maV's real LoadSkinDisk uses Directory.GetFiles(baseDir), without
         # recursion. Image resources must be direct children of the skin root.
         rel = digest[:24]+'.png'
@@ -227,6 +263,8 @@ class Assets:
                   'source_texture_clamp':name.replace('\\','/').casefold() in self.direct}
         if premultiplied:result['alpha_encoding']='cocos-premultiplied-rgb'
         if tiles:result['tiles']=tiles;result['source_png_sha256']=digest
+        elif shared is not None:
+            shared.remember_texture(key, result, digest, path)
         self.cache[cache_key] = result
         self.records.append({'source':name,'flip':flip,'trim_canvas':trim_canvas,'premultiplied':premultiplied,
                              'sha256':tiles[0]['sha256'] if tiles else digest,**result})
@@ -245,7 +283,7 @@ class Assets:
         atlas,frame=self.frames[key]
         canvas=self.image(name)  # Also validate the original atlas/frame bounds.
         if self.trim(name,canvas.size)!=[0,0,*canvas.size]:
-            raise ValueError(f'Musicbar trimmed widget frame is not certified: {name}')
+            raise ValueError(f'进度条图块已裁边，缺少原始边界信息（{name}）')
         x,y,w,h=map(int,re.findall(r'-?\d+',str(frame.get('frame',frame.get('textureRect')))))
         rotated=frame.get('rotated',frame.get('textureRotated',False))
         physical_w,physical_h=(h,w) if rotated else (w,h)
@@ -253,7 +291,7 @@ class Assets:
             cache_key=('atlas-native-uv',str(atlas))
             if cache_key not in self.cache:
                 with Image.open(atlas) as original:image=original.convert('RGBA')
-                if max(image.size)>16384:raise ValueError('Native atlas exceeds the verified texture limit')
+                if max(image.size)>16384:raise ValueError('图集尺寸超过 16384 像素')
                 extent=image.size
                 image=cocos_premultiplied(image.transpose(Image.Transpose.FLIP_TOP_BOTTOM))
                 blob=self.encode_png(image)
@@ -281,7 +319,7 @@ class Assets:
             cache_key=('atlas-extent',str(atlas),bool(rotated))
             if cache_key not in self.cache:
                 with Image.open(atlas) as original:image=original.convert('RGBA')
-                if max(image.size)>16384:raise ValueError('Native atlas exceeds the verified texture limit')
+                if max(image.size)>16384:raise ValueError('图集尺寸超过 16384 像素')
                 if rotated:image=image.transpose(Image.Transpose.ROTATE_90)
                 image=cocos_premultiplied(image)
                 blob=self.encode_png(image)

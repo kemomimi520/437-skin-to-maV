@@ -65,7 +65,7 @@ function LegacyOsu.Parse(text)
     assert(settings.Mode and integer(settings.Mode)==3 and keys>=1 and keys<=10,
         'Ma Skin Bridge: original OSU adapter requires mania with 1..10 keys')
     assert(#timing>0 and #timing<=100000,'Ma Skin Bridge: OSU timing input bounds')
-    assert(#rawNotes>0 and #rawNotes<=100000,'Ma Skin Bridge: OSU note count exceeds verified sort range')
+    assert(#rawNotes>0 and #rawNotes<=100000,'Expected 1 to 100000 OSU notes')
     local rows,points,effects={},{},{};local tempo
     local function beatAt(time)
         local nRows=#rows
@@ -81,7 +81,7 @@ function LegacyOsu.Parse(text)
     end
     for _,fields in ipairs(timing) do
         local time=integer(fields[1]);local length=finite(tonumber(fields[2]))
-        assert(not rows[#rows] or time>=rows[#rows].offset,'Ma Skin Bridge: unsorted OSU timing points are not certified')
+        assert(not rows[#rows] or time>=rows[#rows].offset,'OSU timing points must be sorted by time')
         local inherited=fields[7] and integer(fields[7])==0
         local beat
         if inherited then
@@ -147,7 +147,7 @@ function UnityBridge.LegacyOsuInput(chart,processor,layer,includeScroll)
         local sourceLane=publicGetter(source,'get_X')+1
         if includeScroll then
             local field=assert(carrier:GetType():GetField(NativeBindings.Name('bcay'),20))
-            assert(field:GetValue(carrier)==1,'Ma Skin Bridge: per-note OSU speed is not certified')
+            assert(field:GetValue(carrier)==1,'Expected OSU note speed 1')
         end
         local identity=key(sourceLane,publicGetter(carrier,'get_StartOffset'),publicGetter(carrier,'get_EndOffset'))
         local note=LegacyNoteIdentity.Take(byIdentity,identity)

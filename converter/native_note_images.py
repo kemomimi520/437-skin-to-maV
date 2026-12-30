@@ -13,7 +13,7 @@ def projected_body_texture(image):
     sampling at those bounds stays inside this sprite after atlas packing.
     """
     if min(image.size)<1 or max(image.size)+2>16384:
-        raise ValueError('条身边缘适配会超出已验证的纹理尺寸')
+        raise ValueError('条身纹理尺寸须在 1 到 16382 像素之间')
     w,h=image.size
     padded=Image.new('RGBA',(w+2,h+2))
     padded.paste(image,(1,1))
@@ -33,7 +33,7 @@ def hold_body_slice_edges(image):
     image, including its RGBA edges, remains byte-identical in the centre.
     """
     if image.height+2>16384:
-        raise ValueError('条身边缘适配会超出已验证的纹理尺寸')
+        raise ValueError('条身纹理高度超过 16382 像素')
     result=Image.new('RGBA',(image.width,image.height+2))
     result.paste(image,(0,1))
     result.paste(image.crop((0,0,image.width,1)),(0,0))
@@ -103,7 +103,7 @@ def hold_body_canvas(image, *, width, lane_width, anchor_x, return_info=False):
     if delta>.25:
         raise ValueError('整数纹理边界无法将条身几何误差控制在四分之一逻辑像素内')
     if max(canvas_width,image.height)>16384:
-        raise ValueError('条身边界适配会超出已验证的纹理尺寸')
+        raise ValueError('条身纹理尺寸超过 16384 像素')
     if body_width!=original_width:
         # ShapeSprite samples straight RGBA channels independently. Pillow's
         # default RGBA resize premultiplies first, changing transparent edges.

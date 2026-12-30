@@ -24,13 +24,13 @@ def compile_ui_motion(binding, *, ratio, logical_height, issue, position_anchor=
         rejected=rejected_options(record)
         if rejected or record.get('name') not in NATIVE_KINDS:
             issue('warning','native-rejected-animation-record',
-                  '437 ParseAni 拒绝此记录，未生成替代动画：'+str(record.get('source','')))
+                  '无效动画记录：'+str(record.get('source','')))
             continue
         kind=canonical(record['name'])
         if kind in ('hide','show'):
             continue  # Both attached 437 AnimationManager queues skip 10/11.
         if kind not in METHODS:
-            issue('error','native-ui-motion',f'437 的 {kind} 动画尚未映射普通原生组件')
+            issue('error','native-ui-motion',f'不支持的动画类型 {kind}')
             continue
         try:
             controls=None
@@ -41,7 +41,7 @@ def compile_ui_motion(binding, *, ratio, logical_height, issue, position_anchor=
                 controls=[float(v) for v in split_values(transition.strip('()'))]
                 if len(controls)!=4 or not all(math.isfinite(v) for v in controls):
                     issue('warning','native-rejected-animation-record',
-                          '437 ParseAni 拒绝不含四个有限控制值的 trans 元组，整条动画未附加')
+                          'trans 需要四个有效控制值')
                     continue
                 controls=[float32(v) for v in controls]
             raw_times=split_values(record.get('_time_value','0').strip('()'))
@@ -60,7 +60,7 @@ def compile_ui_motion(binding, *, ratio, logical_height, issue, position_anchor=
             def endpoint(field):
                 value=record.get(field,'0,0' if kind in ('m','size','skew') else '0').strip('()')
                 if value=='fill':
-                    raise ValueError('437 from-current 的附加时刻取值尚未映射，不能替换为零')
+                    raise ValueError('from-current 不支持附加时刻')
                 parts=split_values(value)
                 pcts=None
                 if kind in ('r','f','skewx','skewy'):
@@ -139,7 +139,7 @@ def compile_ui_motion(binding, *, ratio, logical_height, issue, position_anchor=
         except (ValueError,IndexError,OverflowError) as exc:
             if str(exc)=='__rejected_single_scalar_size__':
                 issue('warning','native-rejected-animation-record',
-                      '437 ParseAni 拒绝单标量 size 记录，未生成替代动画：'+str(record.get('source','')))
+                      'size 缺少宽度或高度：'+str(record.get('source','')))
             else:
                 issue('error','native-ui-motion',str(exc))
     motions.sort(key=lambda m:(0 if m.get('instant') else 1,m['start']))

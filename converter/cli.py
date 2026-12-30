@@ -26,7 +26,7 @@ def main(argv=None):
         if (args.keys != 'all' or args.ratio is not None or args.ui_rounding_height is not None
                 or args.native_font_bank is not None or args.native_font_runtime_cache
                 or args.draft or args.preview):
-            raise ValueError('指定了已停用的旧版参数。原生 Key 入口自动选择键数和宽高比分支，仅支持 -o 指定输出。')
+            raise ValueError('参数已停用。用 -o 指定输出位置。')
         generated = convert_input(args.source, output=args.output)
         packages = list(generated) if isinstance(generated, (list, tuple)) else [generated]
         payload = {'source': str(args.source), 'package': str(packages[0]), 'free': False}

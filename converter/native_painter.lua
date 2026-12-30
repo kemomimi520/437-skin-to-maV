@@ -12,7 +12,7 @@ local function initNativePainter(data)
     nativePainterRestore()
     nativePainterConfig=data.native_painter;nativePainterRecords={};nativePainterGroups={}
     if not nativePainterConfig then nativePainter=nil;return end
-    assert(nativePainterConfig.scope=='native-membership-only','Unverified native painter lifetime scope')
+    assert(nativePainterConfig.scope=='native-membership-only','Unknown painter lifetime scope')
     local config=nativePainterConfig
     assert(math.type(config.base)=='integer' and config.base>=-32768 and
         math.type(config.capacity)=='integer' and config.capacity>0 and config.base+config.capacity*5-1<=32767,

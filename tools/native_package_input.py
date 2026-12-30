@@ -36,8 +36,7 @@ def inspect_native_package(package, keys):
         validate_resources(skin,names,scripts,archive.read('info.json') if 'info.json' in names else None)
         if archive.testzip() is not None:
             raise ValueError('MSP 压缩校验失败')
-    # Deliberately do not inherit a receipt's claimed passes or assume that
-    # the absence of an error proves rendered content / online acceptance.
+    # Derive the package summary directly from the archive.
     compiled = {'keys': keys, 'errors': 0, 'issues': [], 'ui_rounding_height': 600,
                 'render_control': 'native_key', 'native_key_package': True,
                 'script_present': bool(skin.meta.script), 'skin_script':skin.meta.script, 'archive': str(package),

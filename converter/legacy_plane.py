@@ -35,7 +35,7 @@ def build_plane(angle, projection, logical_height):
     intercept=projection[13]-slope*projection[15]
     visible_w_min=-intercept/(slope+1)
     if not (0<near_w<visible_w_min and near_w<far_w and slope>0 and intercept<0):
-        raise ValueError('Legacy play-plane clipping context is not verified')
+        raise ValueError('Invalid play-plane clipping range')
     return {'angle':angle,'matrix':matrix,
         'clip_depth':{'near_w':near_w,'far_w':far_w,'visible_w_min':visible_w_min},
         'scroll_scale':f32(.7),

@@ -1,6 +1,5 @@
 -- Flatten the verified old parent traversal into distinct native renderer /
 -- canvas orders. SortingGroup setters are stripped from this maV player.
--- Retain the acceptance gate: admission and retirement can still differ.
 -- The opt-in pool candidate maps physical reuse onto legacy logical slots.
 LegacyLayers={}
 local layerRows,layerSeen={},{}

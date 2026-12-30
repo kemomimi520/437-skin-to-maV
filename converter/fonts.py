@@ -15,7 +15,7 @@ class NativeFontBank:
         d=self.data
         if not (d.get('format')==1 and d.get('native_coverage_bytes_preserved')
                 and d.get('source_executable_sha256')==LEGACY_EXE_SHA256):
-            raise ValueError('Unverified native font bank')
+            raise ValueError('Native font bank format or source mismatch')
         for name,digest in d['atlas_sha256'].items():
             target=(self.root/name).resolve()
             if not target.is_relative_to(self.root) or hashlib.sha256(target.read_bytes()).hexdigest()!=digest:
@@ -32,8 +32,8 @@ class NativeFontBank:
         Newline and trailing whitespace remain explicit until native proofs
         cover their bounds/anchor rules; do not silently approximate them.
         """
-        if '\n' in text or '\r' in text:raise ValueError('Native multiline font layout is not verified')
-        if text.endswith((' ','\t')):raise ValueError('Native trailing-whitespace bounds are not verified')
+        if '\n' in text or '\r' in text:raise ValueError('Expected a single line of text')
+        if text.endswith((' ','\t')):raise ValueError('Remove trailing whitespace from the label')
         pen=0;quads=[];width=0
         for character in text:
             code=ord(character)
@@ -71,7 +71,7 @@ class NativeFontBank:
                 original,u,v,w,h,ox,oy,advance=self.glyphs[code]
                 glyphs[code]=[page,x,y,w,h,ox,oy,advance]
                 if w and h:
-                    if any(int(value)!=value for value in (u,v,w,h,x,y)):raise ValueError('Fractional native atlas grid is not verified')
+                    if any(int(value)!=value for value in (u,v,w,h,x,y)):raise ValueError('Atlas coordinates must be integers')
                     if original not in loaded:
                         with Image.open(self.root/self.pages[original]['file']) as source:loaded[original]=source.convert('RGBA')
                     if page not in generated:generated[page]=Image.new('RGBA',(512,512),(255,255,255,0))

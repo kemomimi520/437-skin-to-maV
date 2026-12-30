@@ -1,9 +1,4 @@
-"""Output paths and native Key package boundaries.
-
-The retained compiler is a Free renderer, even when a Key judge is attached.
-It cannot satisfy the user's native Key / normal ranked-play requirement.
-Do not turn its Free flag off or alter score eligibility to bypass this gate.
-"""
+"""Check output paths and validate native Key package structure."""
 import json
 import os
 from pathlib import Path
@@ -42,25 +37,12 @@ class NativeKeyBackendUnavailable(ValueError):
 
 
 def require_native_key_backend():
-    """Fail before extraction, font work, output writes, or MSP replacement.
-
-    Replace this boundary with a real native Key compiler when that backend
-    exists. There is intentionally no draft/research/CLI bypass switch.
-    """
-    raise NativeKeyBackendUnavailable(
-        '原 Free 转换后端已停用：它不符合原生 Key、皮肤上传及正常成绩上传要求。'
-        '请使用原生 Key 转换入口。本次未生成或替换 MSP。'
-    )
+    """Block legacy Free exports before any file is written."""
+    raise NativeKeyBackendUnavailable('Free 导出已停用，请使用 Key 转换器。')
 
 
 def validate_native_key_package(skin, resource_names, script_sources=None):
-    """Structural rejection only; never a claim of server acceptance.
-
-    Native notes belong to the game's renderer. Only byte-reconstructible
-    ordinary UI / bounded visual-state research templates are permitted;
-    the retained Free program is never permitted, even if relabelled.
-    The MSZ frontend separately blocks unverified visual-state candidates.
-    """
+    """Validate the native tap, hold, UI script and multi-Key branches."""
     problems = []
     if skin.meta.free:
         problems.append('Free 模式')
@@ -75,9 +57,9 @@ def validate_native_key_package(skin, resource_names, script_sources=None):
             from .native_key import validate_basic_script
             validate_basic_script(script_sources.get('native_ui.lua',b''),script_sources['native_ui.json'])
             approved.add('native_ui.lua')
-        else:problems.append('包含尚未审核的运行脚本')
+        else:problems.append('运行脚本不匹配')
     if any(str(name).casefold().endswith(('.lua', '.luac')) and name not in approved for name in resource_names):
-        problems.append('包含未审核的脚本资源')
+        problems.append('包含额外的脚本资源')
     if skin.meta.HasField('key') and skin.meta.key.keys == 0:
         # Native SupportPlayMode accepts zero as wildcard. Require the fully
         # reconstructed manifest and every gated native tap/hold branch;
@@ -95,4 +77,4 @@ def validate_native_key_package(skin, resource_names, script_sources=None):
     if not types.intersection((1, 2, 7)) or not types.intersection((3, 4, 5, 6)):
         problems.append('缺少原生 Key 单键或长条模块')
     if problems:
-        raise ValueError('禁止导出不符合原生 Key 要求的皮肤：' + '；'.join(problems))
+        raise ValueError('Key 皮肤格式错误，' + '、'.join(problems))

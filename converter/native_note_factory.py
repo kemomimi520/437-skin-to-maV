@@ -3,7 +3,7 @@
 The default one-image Scale3, quad Part3, sliced Part3 and tiled Part3 have
 different movement and alpha contracts. A type value is not a maV note type.
 Evidence: 0x4f29f0, its installed vtables, 0x4f1120/1580/1c90/2070 and
-KeyUIS admission 0x5ac1b0. This module does not certify a maV representation.
+KeyUIS admission 0x5ac1b0.
 """
 from dataclasses import asdict, dataclass
 
@@ -71,6 +71,5 @@ def require_mapped_hold_factories(elements):
     unmapped=[name+' ('+plan.name+')' for name,plan in plans.items()
               if plan.name not in ('part3','scale3','scale3part3','tile3')]
     if unmapped:
-        raise ValueError('437 长条工厂尚未映射原生 Key：'+', '.join(unmapped)+
-                         '；这些工厂的资源、边界或生命周期不同，不能按 Part3 生成替代皮肤')
+        raise ValueError('不支持的长条类型：'+', '.join(unmapped))
     return plans

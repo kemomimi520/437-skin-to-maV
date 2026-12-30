@@ -10,7 +10,7 @@ function NativeSourceMotion.Check(config,distance)
     assert((config.scope=='controlled-linear-whole-scale3' or config.scope=='legacy-linear-whole-scale3-v1' or
         config.scope=='legacy-linear-part3-v1' or config.scope=='legacy-mixed-v1') and
         config.logical_height>0 and config.travel_720>0,
-        'Unverified source motion geometry')
+        'Invalid source motion geometry')
     local speed,scale=scale3float(config.speed),scale3float(config.scale)
     assert(speed>0 and scale>0 and math.abs(distance-632.5/scale3float(speed*scale))<1e-8,
         'Source lifetime and motion speed differ')

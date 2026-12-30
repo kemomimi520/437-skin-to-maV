@@ -15,12 +15,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == '__main__':
-    sys.path.insert(0,str(ROOT))
+    sys.path.insert(0, str(ROOT))
 
 from converter.output_contract import check_output
 from converter.package_resources import valid_component
+from converter.app import APP_VERSION
 
-DEFAULT_NAME = 'msz转msp（把msz直接拖到上面）'
+DEFAULT_NAME = f'Ma-Skin-Bridge-{APP_VERSION}-win-x64'
 DIST_DIR = ROOT / 'dist'
 _HASH_NAME_RE = re.compile(r'^[0-9a-f]{40}\.', re.I)
 _EXCLUDED_LEGACY_FILES = frozenset({'song-bg.ogg', 'tempo90.ogg'})
@@ -49,21 +50,64 @@ EXCLUDED_MODULES = (
     'jupyter',
     'pytest',
     'frida',
+    # The converter runs offline. CPython 3.11 supplies its own SHA modules.
+    '_hashlib', '_ssl', 'ssl', 'http', 'ftplib', 'xmlrpc', 'socketserver',
+    'urllib.request', 'urllib.response', 'email', 'asyncio', 'socket',
+    'xml.dom', 'xml.sax', 'xml.pulldom', 'xml.etree.cElementTree',
+    'importlib.metadata', 'importlib.resources', 'tarfile', 'unicodedata',
+    '_pydecimal', 'tracemalloc',
+    'PIL.ImageCms', 'PIL.ImageTk', 'PIL.ImageQt', 'PIL.ImageShow', 'PIL.ImageFont',
+    'converter.compiler', 'converter.preview', 'converter.font_storage',
 )
 
 HIDDEN_IMPORTS = (
     'converter.app',
     'converter.cli',
-    'converter.compiler',
-    'converter.font_storage',
     'converter.msz',
     'converter.native_key',
     'converter.native_multikey',
-    'converter.preview',
     'google.protobuf.descriptor_pool',
     'google.protobuf.message_factory',
     'google.protobuf.descriptor_pb2',
+    'google._upb._message',
 )
+
+IMAGE_PLUGINS = ('Png', 'Jpeg', 'Bmp', 'WebP', 'Gif', 'Tga', 'Ppm', 'Tiff')
+
+
+def _write_spec(directory: Path, stage_data: Path, name: str) -> Path:
+    """Bundle Key resources and use the UCRT supplied with Windows 10 and newer."""
+    directory.mkdir(parents=True)
+    hook = directory / 'hook-PIL.Image.py'
+    plugins = [f'PIL.{prefix}ImagePlugin' for prefix in IMAGE_PLUGINS]
+    hook.write_text(f'hiddenimports = {plugins!r}\n', encoding='utf8')
+    # plistlib uses expat directly. The default hook also requests SAX readers.
+    (directory / 'hook-xml.py').write_text('hiddenimports = []\n', encoding='utf8')
+    inputs = [(str(stage_data), 'converter/data')]
+    from converter.native_key import _compact_lua
+    compiler = (ROOT / 'converter/native_key.py').read_text(encoding='utf8')
+    lua_dir = directory / 'lua'
+    lua_dir.mkdir()
+    for filename in sorted(set(re.findall(r"""['"]([\w-]+\.lua)['"]""", compiler))):
+        path = ROOT / 'converter' / filename
+        # These three files are spliced before whitespace is removed.
+        if filename not in ('native_source_order.lua', 'legacy_source_order.lua', 'legacy_osu.lua'):
+            compact = _compact_lua(path.read_text(encoding='utf8'))
+            path = lua_dir / filename
+            path.write_bytes(compact.encode('utf8'))
+        inputs.append((str(path), 'converter'))
+    spec = directory / 'windows.spec'
+    spec.write_text(f"""
+a = Analysis([{str(ROOT / 'ma_skin_bridge.py')!r}], pathex=[{str(ROOT)!r}],
+             datas={inputs!r}, hookspath=[{str(directory)!r}],
+             hiddenimports={list(HIDDEN_IMPORTS)!r}, excludes={list(EXCLUDED_MODULES)!r},
+             optimize=2)
+a.binaries = [(n, src, kind) for n, src, kind in a.binaries
+              if n.lower() != 'ucrtbase.dll' and not n.lower().startswith('api-ms-win-')]
+exe = EXE(PYZ(a.pure), a.scripts, a.binaries, a.datas, [],
+          name={name!r}, console=True, upx=False)
+""", encoding='utf8')
+    return spec
 
 
 def stage_slim_legacy_resources(src_dir: Path, dst_dir: Path) -> None:
@@ -108,18 +152,24 @@ def _stage_runtime_data(stage_data: Path) -> None:
     leg_src = ROOT / 'analysis/malody-4.3.7/resources'
     if not leg_src.is_dir():
         leg_src = ROOT / 'converter/data/legacy'
-    stage_slim_legacy_resources(leg_src, stage_data / 'legacy')
+    from tools.windows_assets import compact_font, key_assets
+    key_assets(leg_src, stage_data / 'legacy')
 
     font_src = ROOT / 'analysis/malody-4.3.7/native-font-cache/sourcehan24-r2'
     if not font_src.is_dir():
         font_src = ROOT / 'converter/data/native-font-bank'
     stage_slim_font_bank(font_src, stage_data / 'native-font-bank')
 
-    for name in ('legacy-font.otf', 'freetype250.dll', 'FreeType-LICENSE.txt', 'SourceHan-LICENSE.txt'):
+    compact_font(ROOT / 'converter/data', stage_data)
+    shutil.copyfile(ROOT / 'converter/data/freetype250-key.dll', stage_data / 'freetype250.dll')
+    for name in ('FreeType-LICENSE.txt', 'SourceHan-LICENSE.txt'):
         src = ROOT / 'converter/data' / name
         if not src.is_file():
             raise FileNotFoundError(f'Missing runtime asset: converter/data/{name}')
         shutil.copy2(src, stage_data / name)
+    (stage_data / 'NOTICE.txt').write_text(
+        'This software is based in part on the work of the FreeType Team.\n'
+        'Source Han Sans is subsetted for Windows. See SourceHan-LICENSE.txt.\n', encoding='utf8')
 
 
 def build_exe(output_dir: Path = DIST_DIR, name: str = DEFAULT_NAME) -> Path:
@@ -131,8 +181,6 @@ def build_exe(output_dir: Path = DIST_DIR, name: str = DEFAULT_NAME) -> Path:
     target = output_dir / f'{name}.exe'
     check_output(target)
     output_dir.mkdir(parents=True, exist_ok=True)
-    sep = os.pathsep
-
     with tempfile.TemporaryDirectory(prefix='msb-pyi-') as tmp:
         tmp_path = Path(tmp)
         stage_data = tmp_path / 'runtime_data'
@@ -142,28 +190,20 @@ def build_exe(output_dir: Path = DIST_DIR, name: str = DEFAULT_NAME) -> Path:
         spec_dir = tmp_path / 'spec'
         out_stage = tmp_path / 'dist'
 
+        spec = _write_spec(spec_dir, stage_data, name)
         cmd = [
             sys.executable, '-m', 'PyInstaller',
-            '--onefile',
-            '--console',
+            '--log-level', 'WARN',
             '--clean',
             '--noconfirm',
-            '--name', name,
             '--distpath', str(out_stage),
             '--workpath', str(work_dir),
-            '--specpath', str(spec_dir),
-            '--paths', str(ROOT),
-            '--add-data', f'{stage_data}{sep}converter/data',
+            str(spec),
         ]
-        for lua_file in sorted((ROOT / 'converter').glob('*.lua')):
-            cmd.extend(['--add-data', f'{lua_file}{sep}converter'])
-        for mod in HIDDEN_IMPORTS:
-            cmd.extend(['--hidden-import', mod])
-        for mod in EXCLUDED_MODULES:
-            cmd.extend(['--exclude-module', mod])
-        cmd.append(str(ROOT / 'ma_skin_bridge.py'))
 
-        subprocess.run(cmd, cwd=str(ROOT), check=True)
+        # Keep traceback line numbers but omit Python 3.11's per-expression column ranges.
+        subprocess.run(cmd, cwd=str(ROOT), check=True,
+                       env=dict(os.environ, PYTHONNODEBUGRANGES='1'))
 
         built = out_stage / f'{name}.exe'
         if not built.is_file():
@@ -191,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({
         'executable': str(exe_path),
         'bytes': exe_path.stat().st_size,
-        'mb': round(exe_path.stat().st_size / (1024 * 1024), 2),
+        'mb': round(exe_path.stat().st_size / 1_000_000, 2),
         'sha256': hashlib.sha256(exe_path.read_bytes()).hexdigest(),
     }, ensure_ascii=False, indent=2))
     return 0

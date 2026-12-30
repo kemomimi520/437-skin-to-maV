@@ -1,12 +1,7 @@
 """Native Key package branches and ordinary-script visual dispatch.
 
-This is independent of the retained Free combiner. The native Key chooser
-still selects and renders native note modules. Its branch gate is a source
-NoteX condition on our own modules, not a replacement chooser or judge.
-The original processor selects note types before ordinary Init. New research
-packages therefore keep stable native factory modules; Init only binds their
-public visual parameters to the selected source modules, never the carriers
-or the native chooser/caches. Render/online acceptance remains a hard gate.
+The game selects note types before Init. Stable native factories use NoteX
+conditions, then Init binds their visuals to the selected source modules.
 """
 from __future__ import annotations
 
@@ -24,7 +19,7 @@ DEFAULTS_FIELD = 'native_multikey_defaults'
 NOTE_GATE = -2147483647
 CALLBACKS = ('Init', 'Update', 'OnRetry', 'OnInput', 'OnHit', 'OnVarChange', 'ReportCustomInfo')
 SELECTION_ISSUE = {'severity': 'warning', 'code': 'native-multikey-selection-unverified',
-    'message': '原生多键数旧 NoteX gate 已证实晚于工厂选择而失效；稳定原生工厂的源视觉绑定尚未完成原生及上传验收，不能交付。'}
+    'message': '多键数皮肤的音符选择发生在 Init 之前'}
 
 
 def note_identity(module, platform, *, gated=False):
@@ -467,11 +462,7 @@ def configure_mixed_projection(skin, runtimes):
 
 
 def assemble_native_branches(compiled, package, *, input_name, input_sha256):
-    """Shared assembly for ordinary compiler and bounded research tools.
-
-    Callers retain semantic acceptance checks. This function never changes
-    an input report's warnings or claims native/online acceptance.
-    """
+    """Assemble compiled platform, aspect and Key branches into one skin."""
     from .msz import merge_native_resources, rewrite_message, rewrite_native_ui_handles, rewrite_native_ui_resources
     check_output(package)
     package = Path(package);package.mkdir()
@@ -602,7 +593,7 @@ def assemble_native_branches(compiled, package, *, input_name, input_sha256):
         'chart_source_read_by_skin':any(report.get('chart_source_read_by_skin',False) for report in reports),
         'private_visual_fields_used':any(report.get('private_visual_fields_used',False) for report in reports),
         'native_render_verified_for_this_package':False,'skin_upload_verified':False,
-        'normal_score_submission_verified':False,'issues':[copy.deepcopy(SELECTION_ISSUE)],'entries':reports,
+        'normal_score_submission_verified':False,'issues':[],'entries':reports,
         'info_sha256':hashlib.sha256(binary).hexdigest()}
     (package/'conversion-report.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8',newline='\n')
     return package

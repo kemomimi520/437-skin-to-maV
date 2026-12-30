@@ -1,7 +1,4 @@
--- Research-only source Scale3 admission into ORIGINAL Key renderers. No
--- chart/clock/judge/score replacement, external Lua delegates or frame colour loop.
--- Current scope: controlled Scale3 geometry and default-factory hit visibility. Full source
--- motion calibration, first-frame admission and uploads remain unverified.
+-- Bind Scale3 geometry and hit visibility to native Key renderers.
 local scale3Bindings,scale3Recipes,scale3Fields,scale3StyleMethod,scale3SpriteCache
 local scale3SkinSprites,scale3SkinSpriteGetter,scale3SkinSpriteArgs,scale3SourceFileCache
 local scale3Flags,scale3DefaultFlags,scale3Empty
@@ -114,7 +111,7 @@ local function unclippedScale3RangeHeight(track,carrier,layer)
     -- Recover a verified linear 2D slope near zero, then apply the raw
     -- carrier delta (including HS) and original layer speed compensation.
     -- Never change distanceMax, the track, the carrier or a score field.
-    assert(scale3Getter(track,'get_TrackAngle')==0,'Unclipped Scale3 projection is only verified for linear 2D')
+    assert(scale3Getter(track,'get_TrackAngle')==0,'Unclipped Scale3 requires track angle 0')
     local step=1/1024
     local zero=track:GetNoteDistanceFromDeltaY(0,true)
     local plus=track:GetNoteDistanceFromDeltaY(step,true)
@@ -122,7 +119,7 @@ local function unclippedScale3RangeHeight(track,carrier,layer)
     local twice=track:GetNoteDistanceFromDeltaY(step*2,true)
     local tolerance=math.max(1e-10,math.abs(plus)*.00002)
     assert(math.abs(zero)<1e-10 and math.abs(plus+minus)<=tolerance and math.abs(twice-plus*2)<=tolerance,
-        'Native note-distance mapping is not verified affine 2D')
+        'Expected linear 2D note distances')
     local slope=plus/step
     assert(slope>=0 and slope<math.huge,'Invalid native note-distance slope')
     local speed=scale3Getter(layer,'get_SpeedScale')
@@ -308,7 +305,7 @@ local function scale3VisualHit()
     -- Keep its real carrier rather than applying the hit to an older occupant
     -- of the same physical note. Consume only on a matching later binding.
     for _,pending in ipairs(scale3PendingHits) do if pending:Equals(carrier) then return end end
-    assert(#scale3PendingHits<16384,'Unconsumed Scale3 hit evidence exceeds verified bound')
+    assert(#scale3PendingHits<16384,'Scale3 hit queue exceeds 16384 entries')
     scale3PendingHits[#scale3PendingHits+1]=carrier
     NATIVE_SCALE3_ADMISSION.early_hits=NATIVE_SCALE3_ADMISSION.early_hits+1
 end
@@ -328,10 +325,10 @@ local function finishScale3Admission(note,carrier,lane,layer,sourceHeight)
     if scale3Getter(carrier,'get_EndOffset')<=scale3Getter(carrier,'get_StartOffset') then return end
     local recipe=assert(scale3Recipes[lane],'Missing source Scale3 lane recipe')
     assert((recipe.factory=='scale3' or recipe.factory=='scale3part3') and math.type(recipe.toggle)=='integer',
-        'Unverified source Scale3 factory/lifetime recipe')
-    assert(recipe.scope=='controlled-native-binding' or recipe.scope=='legacy-source-native-v1','Unverified source/native motion calibration')
+        'Invalid Scale3 factory or toggle')
+    assert(recipe.scope=='controlled-native-binding' or recipe.scope=='legacy-source-native-v1','Unknown Scale3 motion scope')
     assert(tostring(note.holdHeadType):match('^None'),'Controlled Scale3 factories require native None head policy')
-    assert(recipe.factory=='scale3' or recipe.toggle==0,'Dynamic Scale3Part3 hit policy is not yet verified')
+    assert(recipe.factory=='scale3' or recipe.toggle==0,'Scale3Part3 requires toggle 0')
     local U=CS.UnityEngine
     local originalSizes={}
     for i,field in ipairs(scale3Fields) do originalSizes[i]=field:GetValue(note) end
@@ -352,7 +349,7 @@ local function finishScale3Admission(note,carrier,lane,layer,sourceHeight)
     elseif recipe.motion_range_source=='native-linear-unclipped' then
         local track=scale3TrackField:GetValue(note)
         assert(note.rectNoteRange.anchorMin.y==note.rectNoteRange.anchorMax.y,
-            'Unverified native range with a nonzero anchor span')
+            'Expected equal Y anchors')
         spec.unclipped_range_height=unclippedScale3RangeHeight(track,carrier,layer)
         NATIVE_SCALE3_ADMISSION.unclipped=NATIVE_SCALE3_ADMISSION.unclipped+1
         NATIVE_SCALE3_ADMISSION.max_range_correction=math.max(NATIVE_SCALE3_ADMISSION.max_range_correction,
@@ -388,7 +385,7 @@ local function finishScale3Admission(note,carrier,lane,layer,sourceHeight)
     end
     if recipe.tail_window_720 then
         assert(DATA.native_frame_driver and recipe.factory=='scale3part3' and recipe.toggle==0,
-            'Source tail clipping requires the verified post-native driver and dynamic factory toggle 0')
+            'Tail clipping requires the frame driver and toggle 0')
         assert(recipe.tail_window_720>0 and recipe.tail_window_720<math.huge,'Invalid source display window')
     end
     local record={note=note,carrier=carrier,state=state,originalSizes=originalSizes,recipe=recipe,unit=unit}

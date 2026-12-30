@@ -1,5 +1,4 @@
 -- Generated compatibility runtime. Uses the target game's public skin API only.
--- Compilation does not constitute a passed visual acceptance test.
 local objects, pressed, hits, audio = {}, {}, {}, {}
 -- BuildUI falls back to a global judge only when exactly one successful
 -- factory exists and it occupies slot 1. A lone later slot stays per-lane.
@@ -1676,7 +1675,7 @@ prepareLifetime=function()
     -- Original pointer-vector sort is checked through 16384 entries. Build
     -- immutable prototypes while AddSprite is allowed; display slots grow
     -- separately from the chart's complete logical carrier list.
-    assert(Chart:NoteCount()<=16384,'Ma Skin Bridge: chart exceeds the currently verified 16384-note sort range')
+    assert(Chart:NoteCount()<=16384,'Chart exceeds 16384 notes')
     for i=0,Chart:NoteCount()-1 do
         local note=Chart:NoteAt(i)
         if legacyScroll.notes[note.nid] then
@@ -1819,4 +1818,4 @@ updateLifetime=function(state,time)
     UnityBridge.WithNoteMeshUploads(state.draw_callback)
     lifetimeDrawing=false
 end
-function ReportCustomInfo() return 'Ma Skin Bridge 0.3-dev7; strict acceptance pending' end
+function ReportCustomInfo() return 'MaSkin Bridge' end

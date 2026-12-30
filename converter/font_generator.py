@@ -90,11 +90,20 @@ class FontGenerator:
             legacy = json.loads(local.read_text(encoding='utf-8')).get('legacy')
             if legacy:
                 candidates.append(Path(legacy) / 'skin-ex.bin')
-        self.font_data = next((p.read_bytes() for p in candidates if p.is_file()), None)
+        self.layout = None
+        self.static_mask = None
+        if 'compact_font_sha256' in reference:
+            import lzma
+            from .compact_layout import CompactLayout
+            self.font_data = lzma.decompress((data_root / 'legacy-font.otf.xz').read_bytes())
+            self.layout = CompactLayout(data_root / 'legacy-layout.xz', reference['layout_sha256'])
+            self.static_mask = bytes.fromhex(reference['static_mask'])
+        else:
+            self.font_data = next((p.read_bytes() for p in candidates if p.is_file()), None)
         if self.font_data is None:
             raise ValueError('便携包缺少原版字体资源 legacy-font.otf')
-        if hashlib.sha256(self.font_data).hexdigest() != reference['font_sha256']:
-            raise ValueError('原版字体资源哈希不符，未使用替代字体')
+        if hashlib.sha256(self.font_data).hexdigest() != reference.get('compact_font_sha256', reference['font_sha256']):
+            raise ValueError('字体资源损坏')
         self.library = C.CDLL(str((data_root / 'freetype250.dll').resolve()))
         self.library.msb_font_open.argtypes = [C.c_char_p, C.c_int, C.c_int]
         self.library.msb_font_open.restype = C.c_void_p
@@ -196,7 +205,7 @@ class FontGenerator:
                 record.pack_into(index,code*record.size,offset,len(encoded),start,length,*values)
             block.clear();pending.clear()
         try:
-            for code in range(32,65536):
+            for code in sorted(baked) if self.layout else range(32,65536):
                 if 0xD800<=code<=0xDFFF:continue
                 want_bitmap=code in baked
                 length=self.library.msb_font_glyph(face,code,metrics,pixels if want_bitmap else None,len(pixels) if want_bitmap else 0)
@@ -220,6 +229,8 @@ class FontGenerator:
             flush()
         finally:self.library.msb_font_close(face)
         if line_height is None:raise ValueError('原版字体没有可用字形')
+        if self.layout:
+            count += self.layout.fill(index, record, size, (ascender + line_height + descender) * .5)
         encoded_index=compress_font(index)
         name='font-hybrid-'+hashlib.sha256(encoded_index+payload).hexdigest()
         font={'pixel_size':size,'render_scale':self.reference['legacy_render_scale'],
@@ -236,6 +247,9 @@ class FontGenerator:
         return (font,encoded_index,bytes(payload)),len(encoded_index)+len(payload)
 
     def export_external_size(self, size, codepoints, destination, progress=lambda message:None, *, hybrid=False):
+        if hybrid and self.static_mask is not None and codepoints is not None:
+            if any(c >= 65536 or not (self.static_mask[c >> 3] & (1 << (c & 7))) for c in codepoints):
+                codepoints = None
         if codepoints is not None:
             return externalize_font(self.export_size(size,codepoints),destination)
         if hybrid:

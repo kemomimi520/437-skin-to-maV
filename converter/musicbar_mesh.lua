@@ -44,7 +44,7 @@ function UnityBridge.MusicbarFrame()
             not snapshot and projection:Equals(musicbarFrame.projection)) and
             (PROFILE.native_musicbar_camera_local_candidate or matrix:Equals(musicbarFrame.matrix)))
     if not same then
-        if projection then assert(projection.m02==0 and projection.m12==0 and projection.m32==-1 and projection.m33==0,'Ma Skin Bridge: off-centre/non-perspective Note camera is not certified') end
+        if projection then assert(projection.m02==0 and projection.m12==0 and projection.m32==-1 and projection.m33==0,'Expected a centered perspective note camera') end
         musicbarFrame={camera=camera,transform=transform,projection=projection,matrix=matrix,
             projectionX=projection and projection.m00,projectionY=projection and projection.m11,
             width=width,height=height,unit=unit,

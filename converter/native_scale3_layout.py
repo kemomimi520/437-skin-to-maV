@@ -1,8 +1,6 @@
 """Factory-specific affine layout on a calibrated native Key motion range.
 
 The original 437 source field height and per-lane travel are independent.
-This plans geometry only. It does not prove that a game's processed motion
-range, judgement-line centre or object lifetime already matches 437.
 """
 import math
 

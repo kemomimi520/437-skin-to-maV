@@ -1,9 +1,4 @@
-"""437 MusicBarFactory resources for ordinary native Key UI.
-
-This module emits visual data only.  The six widget functions, factory and
-KeyUIS callbacks were recovered into output/native-musicbar-20261114-r1/core.
-Gameplay chart parsing, input, judgement, score and Replay are not replaced.
-"""
+"""Build the 4.3.7 music bar and its native Key textures."""
 from __future__ import annotations
 
 import hashlib
@@ -54,7 +49,8 @@ def widget_texture(assets, name):
         result={'file':filename,'width':canvas.width,'height':canvas.height,
                 'sample_rect':[left,image.height-top-canvas.height,canvas.width,canvas.height],
                 'texture_extent':list(image.size),'trim':[0,0,*canvas.size],
-                'alpha_encoding':'straight','source_atlas_sha256':hashlib.sha256(atlas.read_bytes()).hexdigest()}
+                'alpha_encoding':'straight','source_atlas_sha256':
+                    getattr(assets, 'original_png_hashes', {}).get(atlas) or hashlib.sha256(atlas.read_bytes()).hexdigest()}
     # The background alone calls Sprite::setRectFixed(true): its UVs are
     # inset by half a source texel. Markers and cursor keep the full frame.
     if key=='g-white.png':
@@ -74,7 +70,7 @@ def compile_musicbar(item, width, height, assets, *, logical_height=600):
     """
     if not {'size','count'}.issubset(item.attrs):return None
     count=native_integer(item.attrs['count'])
-    if not 1<=count<=4096:raise ValueError('Musicbar count exceeds verified 1..4096 visual bound')
+    if not 1<=count<=4096:raise ValueError('进度条数量须在 1 到 4096 之间')
     if item.motion_bindings:
         raise ValueError('Musicbar source motion requires original compound-node mapping')
     if not all(math.isfinite(v) and v>0 for v in (width,height,logical_height)):

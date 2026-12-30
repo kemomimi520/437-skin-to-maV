@@ -1,7 +1,5 @@
--- Research-only scheduling through ORIGINAL NotifyVarChanged/OnVarChange.
--- No Lua delegate is registered on an external C# event. A closed native
--- delegate targets the existing SkinScriptRuntime itself; its OnDestroy
--- clears its OWN Lua actions before disposing the environment.
+-- Schedule through NotifyVarChanged. SkinScriptRuntime clears the
+-- OnVarChange callback in OnDestroy before disposing its Lua environment.
 local nativeFrameDriver
 local function initNativeFrameDriver(data)
     local U=CS.UnityEngine

@@ -1,9 +1,4 @@
--- Research adapter for the original Key renderer's head policy. It uses
--- ordinary OnHit/OnInput, never a Free note callback. Only the two visual
--- enums and the visual head distance may be written. The engine's already
--- evaluated visual distance is read; chart, input, judge, score, replay and settings are
--- never changed. The adapter remains blocked from public MSZ export until its
--- old/new state transitions and platform behaviour have been verified.
+-- OnHit and OnInput update the hold-head display from the native distance.
 local holdModes,holdEventCarrier,holdObjectMethod,holdStateField,holdModeField,holdHeadField
 local holdPublicFlags,holdAllFlags,holdDeclaredFlags,holdDefaultFlags,holdEmptyArguments
 local holdDeltaField,holdRuntimeCarrierField,holdRecords

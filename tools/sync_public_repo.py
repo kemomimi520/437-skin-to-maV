@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -22,6 +23,7 @@ ROOT_FILES = (
     'LICENSE',
     'README.md',
     'requirements.txt',
+    'requirements-build.txt',
     'ma_skin_bridge.py',
 )
 
@@ -52,6 +54,7 @@ PUBLIC_TEST_FILES = (
     'tests/test_native_toggle.py',
     'tests/test_text_variables.py',
     'tests/test_touch_numeric_context.py',
+    'tests/test_windows_packaging.py',
     'tests/data/legacy-keyuis-units.json',
     'tests/data/legacy-metadata-token-values.json',
     'tests/data/legacy-scale3-texcoords.json',
@@ -61,6 +64,8 @@ PUBLIC_TEST_FILES = (
 
 PUBLIC_TOOLS = (
     'tools/build_exe.py',
+    'tools/build_key_freetype.py',
+    'tools/windows_assets.py',
     'tools/local_paths.py',
     'tools/native_package_input.py',
     'tools/sync_public_repo.py',
@@ -135,7 +140,8 @@ def stage_public_tree(stage: Path) -> dict:
         font_src = ROOT / 'converter/data/native-font-bank'
     stage_slim_font_bank(font_src, data_dst / 'native-font-bank')
 
-    for name in ('legacy-font.otf', 'freetype250.dll', 'FreeType-LICENSE.txt', 'SourceHan-LICENSE.txt'):
+    for name in ('legacy-font.otf', 'legacy-layout.xz', 'freetype250.dll', 'freetype250-key.dll',
+                 'FreeType-LICENSE.txt', 'SourceHan-LICENSE.txt'):
         src = ROOT / 'converter/data' / name
         if not src.is_file():
             raise FileNotFoundError(f'Missing runtime asset: converter/data/{name}')
@@ -220,6 +226,13 @@ def push_public_repo(stage: Path, remote_url: str, branch: str, message: str, *,
     return {'branch': branch, 'commit': commit_sha, 'committed': committed, 'pushed': push}
 
 
+def release_notes(tag: str, filename: str) -> str:
+    download = (f'https://github.com/{PUBLIC_REPO_SLUG}/releases/download/'
+                f'{quote(tag, safe="")}/{quote(filename, safe="")}')
+    return (f'[Windows x64 下载]({download}) · [在线转换](https://om.pip.wang/tools/msz-to-msp/)\n\n'
+            '把 `.msz` 或皮肤文件夹拖到 EXE 上，生成的 `.msp` 就在原目录。')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stage', type=Path, default=DEFAULT_STAGE)
@@ -238,6 +251,8 @@ def main():
         from tools.build_exe import build_exe
         exe_path = build_exe()
         repo_flag = PUBLIC_REPO_SLUG
+        page = ['--repo', repo_flag, '--title', args.release_tag,
+                '--notes', release_notes(args.release_tag, exe_path.name)]
         exists = subprocess.run(
             ['gh', 'release', 'view', args.release_tag, '--repo', repo_flag],
             capture_output=True,
@@ -247,15 +262,10 @@ def main():
                 ['gh', 'release', 'upload', args.release_tag, str(exe_path), '--clobber', '--repo', repo_flag],
                 check=True,
             )
+            subprocess.run(['gh', 'release', 'edit', args.release_tag, *page], check=True)
         else:
-            notes = (args.stage.resolve() / 'docs/STATUS.md').read_text(encoding='utf-8')
             subprocess.run(
-                [
-                    'gh', 'release', 'create', args.release_tag, str(exe_path),
-                    '--repo', repo_flag,
-                    '--title', f'437-skin-to-maV {args.release_tag}',
-                    '--notes', notes,
-                ],
+                ['gh', 'release', 'create', args.release_tag, str(exe_path), *page],
                 check=True,
             )
         result['release'] = {'tag': args.release_tag, 'exe': str(exe_path)}

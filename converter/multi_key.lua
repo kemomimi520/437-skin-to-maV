@@ -36,7 +36,7 @@ local function selectEntry()
         local sourcePlatform
         if platform==engine.RuntimePlatform.WindowsPlayer then sourcePlatform='windows'
         elseif platform==engine.RuntimePlatform.Android then sourcePlatform='android'
-        else error('Ma Skin Bridge: unverified source platform '..tostring(platform)) end
+        else error('Unknown source platform '..tostring(platform)) end
         selectedPlatform=sourcePlatform
         entryId=platformEntries[sourcePlatform] and platformEntries[sourcePlatform][keys]
         assert(entryId,'Ma Skin Bridge: this MSZ has no '..sourcePlatform..' '..tostring(keys)..'K definition')
@@ -78,4 +78,4 @@ function OnInput() if active then return active.OnInput() end end
 function OnHit() if active then return active.OnHit() end end
 function OnDrawNote(...) return selectEntry().OnDrawNote(...) end
 function OnNoteMove(...) return selectEntry().OnNoteMove(...) end
-function ReportCustomInfo() return 'Ma Skin Bridge MSZ; native visual acceptance pending' end
+function ReportCustomInfo() return 'MaSkin Bridge' end

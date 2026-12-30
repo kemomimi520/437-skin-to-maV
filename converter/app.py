@@ -10,8 +10,8 @@ import time
 from . import __version__
 from .msz import batch_conflicts, convert_input
 
-APP_VERSION = __version__
-APP_TITLE = f'437-skin-to-maV ({APP_VERSION}) · Malody 4.3.7 -> Malody V 原生 Key 转换器'
+APP_VERSION = __version__ + '.1'
+APP_TITLE = f'MaSkin Bridge v{APP_VERSION}'
 
 
 def _configure_console() -> None:
@@ -86,84 +86,56 @@ def split_dropped_paths(raw: str) -> list[Path]:
     return [Path(tok) for tok in tokens if tok]
 
 
-def _format_size(path: Path) -> str:
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return '?'
-    if size >= 1024 * 1024:
-        return f'{size / (1024 * 1024):.2f} MB'
-    return f'{size / 1024:.1f} KB'
-
-
 def run_batch(paths: list[Path]) -> int:
     total = len(paths)
     conflicts = batch_conflicts(paths)
-    ok_count = 0
-    fail_count = 0
-    t_all = time.perf_counter()
+    failed = 0
+    started = time.perf_counter()
+    terminal = bool(sys.stdout and sys.stdout.isatty())
 
     for idx, src in enumerate(paths, 1):
-        print(f'\n[{idx}/{total}] 正在转换：{src.name}', flush=True)
-        t0 = time.perf_counter()
-        last_msg = ''
-        is_tty = bool(sys.stdout and sys.stdout.isatty())
-        inline_len = 0
+        prefix = f'[{idx}/{total}] ' if total > 1 else ''
+        print(f'{prefix}正在转换 {src.name}', flush=True)
+        inline = False
 
-        def clear_inline() -> None:
-            nonlocal inline_len
-            if inline_len > 0:
-                print('\r' + (' ' * inline_len) + '\r', end='', flush=True)
-                inline_len = 0
+        def clear_progress() -> None:
+            nonlocal inline
+            if inline:
+                print('\r' + ' ' * 48 + '\r', end='', flush=True)
+                inline = False
 
-        def on_progress(msg: str) -> None:
-            nonlocal last_msg, inline_len
-            if msg == last_msg:
-                return
-            last_msg = msg
-            if msg.startswith('正在生成原生组件：'):
-                if is_tty:
-                    line = f'  {msg}'
-                    pad = max(0, inline_len - len(line))
-                    print('\r' + line + (' ' * pad), end='', flush=True)
-                    inline_len = len(line)
-                return
-            if msg.startswith('提示：') or msg.startswith('正在'):
-                clear_inline()
-                print(f'  {msg}', flush=True)
+        def on_progress(message: str) -> None:
+            nonlocal inline
+            if message.startswith('提示：'):
+                clear_progress()
+                print(message, flush=True)
+            elif terminal and message.startswith(('转换 ', '合并皮肤资源', '正在生成 MSP')):
+                clear_progress()
+                print(message, end='', flush=True)
+                inline = True
 
         try:
             if idx - 1 in conflicts:
-                raise ValueError(f'多个输入会写入同一 MSP，已跳过冲突项：{conflicts[idx - 1]}')
+                raise ValueError(f'多个输入指向同一文件 {conflicts[idx - 1]}')
             result = convert_input(src, progress=on_progress)
-            clear_inline()
-            outputs = list(result) if isinstance(result, (list, tuple)) else [result]
-            elapsed = time.perf_counter() - t0
-            print(f'[成功] 耗时 {elapsed:.2f}s，已生成原生 Key (.msp)：', flush=True)
+            clear_progress()
+            outputs = result if isinstance(result, (list, tuple)) else [result]
             for out_path in outputs:
-                print(f'  {out_path}', flush=True)
-                print(f'  ({_format_size(out_path)})', flush=True)
-            ok_count += 1
+                print(f'已保存 {out_path}', flush=True)
         except Exception as err:
-            clear_inline()
-            elapsed = time.perf_counter() - t0
-            print(f'[失败] 耗时 {elapsed:.2f}s：{err}', file=sys.stderr, flush=True)
-            fail_count += 1
+            clear_progress()
+            print(f'转换失败　{err}', file=sys.stderr, flush=True)
+            failed += 1
 
-    total_elapsed = time.perf_counter() - t_all
-    print('\n' + '=' * 60, flush=True)
-    print(f'全部完成：成功 {ok_count} 个，失败 {fail_count} 个（总耗时 {total_elapsed:.2f}s）', flush=True)
-    return 0 if fail_count == 0 else 1
+    if total > 1:
+        elapsed = time.perf_counter() - started
+        print(f'完成 {total - failed}/{total}　用时 {elapsed:.1f} 秒', flush=True)
+    return int(failed > 0)
 
 
 def _print_banner() -> None:
-    print('=' * 60)
-    print(f' {APP_TITLE}')
-    print('=' * 60)
-    print('用法：直接把 .msz 文件或 4.3.7 皮肤文件夹拖到本 exe 图标上即可转换！')
-    print('      生成的原生 Key (.msp, free=false) 会自动保存在原文件同级目录。')
-    print('      （也支持把文件直接拖进当前窗口后按回车转换；直接按回车退出）')
-    print('=' * 60, flush=True)
+    print(APP_TITLE)
+    print('将 .msz 或皮肤文件夹拖入窗口，按回车转换。', flush=True)
 
 
 def _interactive_loop() -> int:
@@ -171,7 +143,7 @@ def _interactive_loop() -> int:
     last_code = 0
     while True:
         try:
-            line = input('\n请拖入 .msz 或皮肤文件夹路径（直接回车退出）：')
+            line = input('\n皮肤路径（留空退出）> ')
         except (EOFError, KeyboardInterrupt):
             break
         raw = line.strip()
@@ -211,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     code = run_batch([Path(a) for a in raw_args])
     if not no_pause and owns_console():
         try:
-            input('\n按回车键退出...')
+            input('\n回车退出')
         except (EOFError, KeyboardInterrupt):
             pass
     return code

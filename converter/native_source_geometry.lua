@@ -28,7 +28,7 @@ function NativeSourceGeometry.ScreenToWorld(camera,x,yTop,depth,width,height)
         'Invalid native camera unprojection context')
     assert(math.abs(projection.m30)<1e-6 and math.abs(projection.m31)<1e-6 and
         projection.m32<-.999 and math.abs(projection.m33)<1e-6,
-        'Original note camera is not a verified perspective projection')
+        'Expected a perspective note camera')
     local ndcX=((x-rect.x)/rect.width)*2-1
     local ndcY=((height-yTop-rect.y)/rect.height)*2-1
     local z=-depth;local clipW=-z

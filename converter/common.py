@@ -49,7 +49,7 @@ def font_bank():
     for path in (DATA / 'native-font-bank', ROOT / 'analysis/malody-4.3.7/native-font-cache/sourcehan24-r2'):
         if (path / 'font-bank.json').is_file():
             return path
-    raise FileNotFoundError('测试版字体资源缺失，请使用完整便携目录')
+    raise FileNotFoundError('缺少字体数据')
 
 
 def skin_info_payload(meta, key_count):

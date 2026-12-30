@@ -18,8 +18,7 @@ def compile_preview(source,destination,keys,*,archive_input=False,runtime_phase_
     doc=parse(source,keys,RATIO,platform=source_platform)
     candidate_projection=None
     if archive_input:
-        # An archive has no installation/window ancestry. Preserve the preview
-        # reference explicitly, without claiming this archive's context was proved.
+        # Archives use the preview projection stored with the font bank.
         bank=json.loads((font_bank()/'font-bank.json').read_text(encoding='utf-8'))
         candidate_projection=dict(bank['native_ui_projection'])
         candidate_projection['source_context_verified']=False
@@ -35,10 +34,4 @@ def compile_preview(source,destination,keys,*,archive_input=False,runtime_phase_
         'maximum_chart_notes':16384,'reference_aspect':'1024:600','old_speed_scale':[1,1],
         'old_judge_ahead':160,'formal_acceptance':False}
     (destination/'conversion-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
-    (destination/'测试说明.txt').write_text(
-        '这是可导入的测试皮肤，尚未完成整套 1:1 验收。\n'
-        '使用旁边的 .draft.msp 在 maV 中手动导入；转换器不会写入游戏安装目录。\n'
-        '当前用于 MC / mania OSU 谱面测试（排序验证至 16384 音符）；验证基准为 1024:600，旧速度/缩放为 1。\n'
-        '超范围、源谱面/原生音符数量不匹配或未支持的定义可能拒绝加载；详见 conversion-report.json。\n'
-        '请重点对照渐入、长条落点、收缩退场、遮挡顺序与文字。\n',encoding='utf-8')
     return report

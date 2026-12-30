@@ -210,8 +210,6 @@ function UnityBridge.FrameDeltaMilliseconds()
     if not previous then return 0 end
     -- maV throttles Lua Update independently of rendering. One render-frame
     -- delta loses the intervening frames; sample actual unscaled elapsed.
-    -- This preserves the running clock across chart speed/seek. Exact old
-    -- scheduler phase and rendering during native pause remain unverified.
     return UnityBridge.Float(UnityBridge.Float(math.max(0,now-previous))*1000)
 end
 function UnityBridge.ProjectLifetimeGroup(mod)
@@ -221,7 +219,7 @@ function UnityBridge.ProjectLifetimeGroup(mod)
     -- Proven old Sprite commands have z=0 and affine world transforms.
     -- Scale the entire owned group so head, body, tail and rotation share
     -- the original plane projection. Retain native group depth and units.
-    assert(p[4]==0 and p[8]==0 and p[16]>0,'Ma Skin Bridge: unverified note projection plane')
+    assert(p[4]==0 and p[8]==0 and p[16]>0,'Invalid note projection plane')
     local transform=mod.gameObject.transform;local scale=transform.localScale
     local sx=p[1]*projection.logical_width/(2*p[16])
     local sy=p[6]*projection.logical_height/(2*p[16])
@@ -507,7 +505,7 @@ function UnityBridge.PrepareTextReader(obj)
                     local watcher
                     if kind==1 then watcher=runtime:WatchForInt(trigger)
                     elseif kind==2 or kind==3 then watcher=runtime:WatchForDouble(trigger)
-                    else error('unverified native text dependency type') end
+                    else error('Unknown text dependency type') end
                     local read,value=publicNumericReader(watcher,'get_Value')
                     record={read=read,value=value,readers=setmetatable({},{__mode='k'})}
                     pending[id]=record
@@ -663,7 +661,7 @@ function UnityBridge.LegacyClockInput(includeScroll)
         return member:GetValue(object)
     end
     local function fraction(value)
-        assert(publicGetter(value,'get_IsBeatValid'),'Ma Skin Bridge: absolute chart timings are not certified for this candidate')
+        assert(publicGetter(value,'get_IsBeatValid'),'Expected beat-relative chart timings')
         local f=publicGetter(value,'get_Beat')
         return {publicGetter(f,'get_Int'),publicGetter(f,'get_Numer'),publicGetter(f,'get_Denom')}
     end
@@ -682,7 +680,7 @@ function UnityBridge.LegacyClockInput(includeScroll)
     assert(list.Count==Chart:NoteCount(),'Ma Skin Bridge: native note timing count mismatch')
     for i=0,list.Count-1 do
         local source=field(list[i],'bcbb');local note=Chart:NoteAt(i)
-        if includeScroll then assert(field(list[i],'bcay')==1,'Ma Skin Bridge: per-note speed is not certified for this scroll candidate') end
+        if includeScroll then assert(field(list[i],'bcay')==1,'Expected per-note scroll speed 1') end
         -- ProcessorFree keeps the original NoteKey on bcbb while Flip/Luck
         -- changes ScriptNote.x. Match source order with the former, draw and
         -- judge with the latter; they are different identities after Mods.
@@ -1099,7 +1097,7 @@ local function updateUIFrame(layer,width,height,gl)
     local projection=layer.projection
     if projection then
         local p=projection.matrix
-        assert(p[4]==0 and p[8]==0 and p[16]>0,'Ma Skin Bridge: unverified UI projection plane')
+        assert(p[4]==0 and p[8]==0 and p[16]>0,'Invalid UI projection plane')
         local sx=p[1]*projection.logical_width/(2*p[16])
         local sy=p[6]*projection.logical_height/(2*p[16])
         transform.localScale=CS.UnityEngine.Vector3(sx/(gl*unit),sy/(gl*unit),1/(gl*unit))

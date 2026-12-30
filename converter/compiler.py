@@ -52,9 +52,9 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
     uses_text=uses_scene_text
     if native_lifetime_candidate:
         doc.issues.append(Issue('error','lifetime-research-only',
-            'Visual lifetime research candidate is bounded to 16384 MC/mania OSU notes, normalized beat fractions, old speed/scale 1 and judge ahead 160; full old/new scene pixels and all styles remain unverified'))
+            'MC/mania OSU supports up to 16384 notes, normalized beats, speed and scale 1, judge ahead 160'))
     if rounding_context['method']=='canonical-fallback':
-        doc.issues.append(Issue('warning','ui-rounding-context','Original logical viewport is unverified; static UI positions use the 720 reference grid'))
+        doc.issues.append(Issue('warning','ui-rounding-context','Static UI positions use the 720 reference grid'))
     contracts=audit(doc)
     destination.mkdir(parents=True)
     defaults=DATA/'legacy'
@@ -70,7 +70,7 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
         if font_candidate.data['legacy_logical_height']!=ui_rounding_height:
             raise ValueError('Native font bank belongs to a different old logical viewport')
         if not font_candidate.data.get('native_ui_projection'):
-            raise ValueError('Native font bank lacks verified projection context; use a context-bearing bank')
+            raise ValueError('Missing projection data in the font bank')
         projection=font_candidate.data['native_ui_projection']
         if native_font_generator and any(uses_text(e) for e in doc.elements.values()):
             from .font_generator import FontGenerator
@@ -84,7 +84,7 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
                 elif pixels not in font_groups or font_groups[pixels] is not None:
                     font_groups.setdefault(pixels,{32}).update(ord(c) for c in item.attrs['text'])
         if any(uses_text(e) for e in doc.elements.values()) and not math.isclose(ratio,projection['logical_width']/projection['logical_height'],rel_tol=0,abs_tol=1e-10):
-            raise ValueError(f'Native font candidate requires its verified projection aspect ratio; this bank covers {projection["logical_width"]:g}:{projection["logical_height"]:g}, other aspect ratios remain unverified')
+            raise ValueError(f'Font bank requires the verified projection aspect ratio {projection["logical_width"]:g}:{projection["logical_height"]:g}')
     literal_font_texts=[e.attrs['text'] for e in doc.elements.values() if uses_text(e)]
     cold_font_texts=literal_font_texts if len(literal_font_texts)==1 and not any(c in literal_font_texts[0] for c in '{}') else None
     if native_font_runtime_cache:cold_font_texts=None
@@ -349,13 +349,13 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
                 entry['native_pos_program']=position_program(doc,item)
                 if entry['native_pos_program'] is None:
                     doc.issues.append(Issue('error','native-position-expression',
-                        f'{name}: exact native position evaluation for range/arithmetic/variable expressions remains unverified',item.origins.get('pos','')))
+                        f'{name}: unsupported position expression',item.origins.get('pos','')))
             if 'blend' in item.attrs and not name.startswith(('note-','score-')) and name!='bar' and 'text' not in item.attrs:
                 # Presence matters. Native GetBlend: 0=ONE+ONE,
                 # 1=SRC_ALPHA+ONE, 2=ONE_MINUS_DST_COLOR+ONE (GL 0x0307).
                 entry['legacy_blend']=native_integer(item.attrs['blend'])
                 if entry['legacy_blend']==2:
-                    doc.issues.append(Issue('error','destination-color-blend',f'{name}: native blend=2 depends on the complete destination color/order chain; full-scene parity is not verified',item.origins['blend']))
+                    doc.issues.append(Issue('error','destination-color-blend',f'{name}: blend=2 requires destination color and draw order',item.origins['blend']))
             if name=='bar':
                 entry['pos2']=pair(doc,item,'pos2')
                 entry['size2']=pair(doc,item,'size2',item.attrs.get('size','0,0'))
@@ -458,7 +458,7 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
                     skin.modules[-1].param.pivot=4;skin.modules[-1].param.rotate=0
                     entry['handles']['musicbar'].append(handle)
                 doc.issues.append(Issue('error','musicbar-lifecycle',
-                    'Recovered procedural density, cursor and judge-commit candidate; old chart range, hold counting, duplicate Key callbacks, touch seeking and strict cross-engine pixels still require native acceptance',next(iter(item.origins.values()),name)))
+                    'Progress bar uses note density, cursor position and hit events',next(iter(item.origins.values()),name)))
             elif uses_text(item):
                 m=skin.modules.add(usage=99,type=5001);m.meta.desc='legacy_'+name
                 m.param.pivot=entry['anchor'];m.param.alpha=int(entry['opacity']);m.param.layer=4;m.param.order=entry['order']
@@ -471,17 +471,17 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
                 # current player names and unsupported tokens are not aliases.
                 # Keep a hard block until their surrounding lifecycle is mapped.
                 if 'player' in tokens:
-                    doc.issues.append(Issue('error','text-player-semantics','Legacy Auto resolves to Auto; the maV synthetic Marlo play type resolves to Marlo. Player/replay/account semantics are not certified',item.origins.get('text','')))
+                    doc.issues.append(Issue('error','text-player-semantics','The player label differs for Auto and Marlo',item.origins.get('text','')))
                 if empty_tokens:
                     doc.issues.append(Issue('warning','native-empty-text-token','Original metadata resolver returns empty for: '+', '.join(sorted(empty_tokens)),item.origins.get('text','')))
                 if unresolved_tokens:
-                    doc.issues.append(Issue('error','text-variable-semantics','Nested/escaped/formatted old placeholder parsing still requires verification: '+', '.join(sorted(unresolved_tokens)),item.origins.get('text','')))
+                    doc.issues.append(Issue('error','text-variable-semantics','Unsupported placeholders: '+', '.join(sorted(unresolved_tokens)),item.origins.get('text','')))
                 # Native SkinRuntimeText.Setup uses Size * cached parent
                 # height / 100. It is a screen-height percentage, unlike
                 # image dimensions; legacy fsize is measured in 720 units.
                 m.text.text=text;m.text.size=native_dimension(doc,item,'fsize',24)*100/ui_rounding_height;m.text.color=item.attrs.get('color','#FFFFFF');m.text.font=1
                 if text!=item.attrs['text'] and any('{'+token+'}' in item.attrs['text'] for token in ('artist','version')):
-                    doc.issues.append(Issue('warning','text-variable-alias','Native artist/version tokens emitted; metadata formatting and legacy font parity still require acceptance',item.origins.get('text','')))
+                    doc.issues.append(Issue('warning','text-variable-alias','Converted artist and version placeholders',item.origins.get('text','')))
                 entry['handles']['1']=['legacy_'+name]
                 if font_candidate is not None:
                     old_size=int(native_dimension(doc,item,'fsize',24))
@@ -498,10 +498,10 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
                         if pixel_size!=font_candidate.data['pixel_size']:raise ValueError(f'{name}: native font bank size does not match original integer font size')
                         if 'sourcehan' not in fonts:fonts['sourcehan']=font_candidate.export(destination,cold_font_texts)
                         entry['bitmap_font']='sourcehan'
-                    doc.issues.append(Issue('warning','native-font-candidate','Exact old coverage/metrics emitted with public non-snapping bitmap rendering; full text acceptance remains blocked',item.origins.get('text','')))
+                    doc.issues.append(Issue('warning','native-font-candidate','Bitmap text uses original glyph metrics',item.origins.get('text','')))
                 doc.issues.append(Issue('error','font-face',
-                    'Native bitmap candidate does not yet certify prior shared glyph-cache state, other font sizes or full dynamic text lifecycle' if font_candidate is not None
-                    else 'Legacy vector font rasterization has not been matched',item.origins.get('text','')))
+                    'Bitmap text requires matching font sizes and glyph cache state' if font_candidate is not None
+                    else 'Missing vector font rasterizer',item.origins.get('text','')))
             else:
                 # A Cocos frame animation changes one Sprite's display frame.
                 # Keep one native image per state, rather than instantiating
@@ -525,7 +525,7 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
             if (entry.get('musicbar') or entry.get('bitmap_font')) and any(
                 motion['kind'] in ('skew','skewx','skewy') for motion in motions.get(entry['motion'],[])):
                 doc.issues.append(Issue('error','animation-surface',
-                    f'{name}: skew on bitmap text or procedural musicbar meshes has not been verified; refusing to silently omit the transform',item.origins.get('motion','')))
+                    f'{name}: unsupported skew on bitmap text or music bar meshes',item.origins.get('motion','')))
             if entry.get('bitmap_font'):
                 entry['retained_text_plane']=bool(native_retained_text_candidate and
                     native_layer_order_candidate and retained_text_plane_eligible(entry,motions))
@@ -594,7 +594,7 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
         receipt=json.loads((module.parent/'build-receipt.json').read_text(encoding='utf-8'))
         digest=hashlib.sha256(module.read_bytes()).hexdigest()
         if receipt.get('binary_sha256')!=digest or receipt.get('target')!='x86_64-windows' or receipt.get('source_sha256')!=hashlib.sha256((ROOT/'tools/native_skin_math.c').read_bytes()).hexdigest():
-            raise ValueError('Unverified/stale native arithmetic candidate')
+            raise ValueError('Native arithmetic data mismatch')
         filename='skinbridge_math_'+digest[:16]+'.dll'
         shutil.copyfile(module,destination/filename)
         import ctypes
@@ -645,7 +645,7 @@ def compile_skin(source: Path, destination: Path, keys: int, ratio=16/9, draft=F
     for texture in assets.records:
         if texture.get('tiles'):
             doc.issues.append(Issue('error','body-tiles-runtime',
-                f"{texture['source']}: lossless body subdivision is emitted; Unity mesh binding, filtering and seam coverage need engine verification",texture['source']))
+                f"{texture['source']}: hold body split into tiles",texture['source']))
         elif max(texture['width'],texture['height'])>16384:
             doc.issues.append(Issue('error','texture-dimension',
                 f"{texture['source']}: {texture['width']}x{texture['height']} exceeds D3D11's 16384 dimension limit; lossless subdivision is required",

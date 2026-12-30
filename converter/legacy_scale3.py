@@ -31,7 +31,7 @@ def vertical_parts(texture_size,content_size,part=None):
     Source Rect Y increases down the texture; local node Y increases upwards.
     Cocos compares both slice boundaries to zero before falling back to
     WIDTH thirds, even for a vertical sprite. The note-factory default is
-    separately (0,1), not thirds. A zero centre interval is not certified.
+    (0,1).
     """
     w,h=map(float32,texture_size);cw,ch=map(float32,content_size)
     if not all(math.isfinite(v) for v in (w,h,cw,ch)) or min(w,h)<=0:
